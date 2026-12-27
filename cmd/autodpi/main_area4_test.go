@@ -220,7 +220,7 @@ func TestArea4_StatusOutput(t *testing.T) {
 		Engines:  []string{"tlsrec", "ciadpi"},
 		Observer: observer.Stats{Conns: 10, Direct: 6, Fallback: 2, Passthrough: 1}})
 	r := e.run(t, "status")
-	for _, want := range []string{"autodpi 9.9 · pid 42 · çalışma süresi 1m0s", "AKTİF — sing-box pid 77 — hi", "AS1 Test [asn:1]", "5 kayıt", "Açık:      2 alan adı", "tlsrec > ciadpi", "10 bağlantı: 6 direkt, 2 yedek motorla açıldı, 1 gözlenmeden geçti"} {
+	for _, want := range []string{"autodpi 9.9 · pid 42 · çalışma süresi 1m0s", "AKTİF — sing-box pid 77 — hi", "AS1 Test [asn:1]", "5 kayıt", "Açık:      2 alan adı", "tlsrec > ciadpi", "10 bağlantı: 6 direkt, 2 motorla açıldı, 1 gözlenmeden geçti"} {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("status lacks %q:\n%s", want, r.out)
 		}
@@ -296,6 +296,29 @@ func TestArea4_TestArgParsing(t *testing.T) {
 	r := e.run(t, "test", "a.com", "b.com")
 	if r.code == 0 || !strings.Contains(r.err, "b.com") || len(e.reqs) != n {
 		t.Errorf("`test a.com b.com`: %+v (requests %d -> %d)", r, n, len(e.reqs))
+	}
+}
+
+// A flag after a stray word is not read by the flag package: the command
+// refuses the word instead of running without the flag.
+func TestWordsAfterACommandThatTakesNoneAreRefused(t *testing.T) {
+	e := newArea4Env(t, func(r ipc.Request) (any, error) { return nil, nil })
+	for _, args := range [][]string{{"list", "home", "--all"}, {"log", "100"}, {"uninstall", "all", "--purge"}, {"daemon", "x", "--no-tun", "--for", "1s"}} {
+		if r := e.run(t, args...); r.code != 2 || !strings.Contains(r.err, args[1]) || len(e.reqs) != 0 {
+			t.Errorf("%v: %+v (requests %d)", args, r, len(e.reqs))
+		}
+	}
+}
+
+// The service takes the engine out even when WARP cannot be put back in its
+// own mode, and says so in the answer: the command must not claim it was.
+func TestWarpOffSaysWhatWentWrong(t *testing.T) {
+	e := newArea4Env(t, func(r ipc.Request) (any, error) {
+		return map[string]any{"on": false, "warning": "WARP eski kipine alınamadı: x"}, nil
+	})
+	r := e.run(t, "maint", "warp-off")
+	if r.code != 0 || !strings.Contains(r.out+r.err, "WARP eski kipine alınamadı: x") || strings.Contains(r.out, "eski kipine alındı") {
+		t.Errorf("%+v", r)
 	}
 }
 

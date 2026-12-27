@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -72,7 +74,9 @@ func newHarness(t *testing.T) *harness {
 		return nil, os.ErrNotExist
 	})
 	for i := 0; i < 100; i++ {
-		if _, err := os.Stat(sock); err == nil {
+		// Not Stat: the file is there a moment before anybody listens on it.
+		if c, err := net.Dial("unix", sock); err == nil {
+			c.Close()
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -200,6 +204,34 @@ func TestMiniPageAndTrayActions(t *testing.T) {
 	}
 	if c, _ := h.do(t, "POST", "/api/tray/hide", "", map[string]string{"X-Token": ""}); c != 403 {
 		t.Errorf("tray action without token: %d", c)
+	}
+}
+
+// "Remove" on the settings page while the small window updates: the second one
+// is told to wait, and what changes nothing here still works.
+func TestOneHostChangeAtATime(t *testing.T) {
+	h := newHarness(t)
+	in, out := make(chan struct{}), make(chan struct{})
+	h.srv.Tray = map[string]func() error{
+		"update":    func() error { close(in); <-out; return nil },
+		"uninstall": func() error { return nil },
+		"close":     func() error { return nil },
+	}
+	done := make(chan int)
+	go func() { c, _ := h.do(t, "POST", "/api/tray/update", "", nil); done <- c }()
+	<-in
+	if c, _ := h.do(t, "POST", "/api/tray/uninstall", "", nil); c != http.StatusConflict {
+		t.Errorf("a second change beside the first: %d", c)
+	}
+	if c, _ := h.do(t, "POST", "/api/tray/close", "", nil); c != 200 {
+		t.Errorf("closing the window meanwhile: %d", c)
+	}
+	close(out)
+	if c := <-done; c != 200 {
+		t.Errorf("update: %d", c)
+	}
+	if c, _ := h.do(t, "POST", "/api/tray/uninstall", "", nil); c != 200 {
+		t.Errorf("after the first has ended: %d", c)
 	}
 }
 
@@ -509,6 +541,16 @@ func TestSavingThePagesFullFormDoesNotRestartForNothing(t *testing.T) {
 	if len(calls) != 1 || calls[0] != "maint restart" {
 		t.Fatalf("a real change did not restart the service: %v", calls)
 	}
+	// WARP's proxy as the last engine: the page does not send it (app.js
+	// leaves it out of the form) and the save keeps it.
+	calls = nil
+	if err := os.WriteFile(path, []byte(`{"engines":["tlsrec","ciadpi","tlsspoof","warp"],"warp_proxy_port":40000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	post(form(func(m map[string]any) { m["update_check_hours"] = 6 }))
+	if len(calls) != 0 {
+		t.Fatalf("with WARP on, a save of the update setting alone restarted the service: %v", calls)
+	}
 }
 
 // A file that parses and holds a value the service refuses, in a key the
@@ -517,7 +559,7 @@ func TestSavingThePagesFullFormDoesNotRestartForNothing(t *testing.T) {
 func TestSaveOverAConfigTheServiceRefuses(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	bad := `{"max_conn": 99999, "dns_takeover": false}`
+	bad := `{"warp_proxy_port": 99999, "dns_takeover": false}`
 	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -752,5 +794,22 @@ func TestTheChecksAndTheMeasurementFromThePage(t *testing.T) {
 	}
 	if c, _ := h.do(t, "POST", "/api/lab", `{"host":"a.com"}`, map[string]string{"X-Token": ""}); c != 403 {
 		t.Fatalf("lab without the token: %d", c)
+	}
+}
+
+// A page opened before the service added WARP by itself does not list it: its
+// save must not take WARP out. Only the switch does.
+func TestSaveKeepsWarpProxy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"engines": ["tlsrec", "warp"], "warp_proxy_port": 40000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := config.Default()
+	b, err := MergeConfig(path, Settings{Engines: []string{"ciadpi", "tlsrec"}, SpoofSNI: d.SpoofSNI, RetestHours: 3, HedgeMS: 1200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := config.Parse(b); err != nil || !slices.Equal(c.Engines, []string{"ciadpi", "tlsrec", "warp"}) {
+		t.Fatalf("engines %v, %v", c.Engines, err)
 	}
 }

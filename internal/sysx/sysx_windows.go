@@ -75,6 +75,68 @@ func openNoFollow(path string, access uint32) (windows.Handle, error) {
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 }
 
+// OpenOutFile opens path for writing from the start: the file an unelevated
+// window made in the user's TEMP for an elevated `autodpi logged FILE` (or
+// `autodpi-tray --remove FILE`). Another program of that user can put a link
+// at that name while the permission prompt is up, so a link, a directory or a
+// file with a second name is refused, and a missing file is created only where
+// no name exists (CREATE_NEW).
+func OpenOutFile(path string) (*os.File, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		h, err = windows.CreateFile(p, windows.GENERIC_WRITE, share, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	err = plainFile(h)
+	if err == nil {
+		err = windows.SetEndOfFile(h) // the handle is at offset 0: truncate, as O_TRUNC did
+	}
+	if err != nil {
+		windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// OpenAppend opens path to add to it, with the same refusals: the trial's log
+// lies in the folder the user unpacked, and the trial runs elevated.
+func OpenAppend(path string) (*os.File, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+	h, err := windows.CreateFile(p, windows.FILE_APPEND_DATA|windows.SYNCHRONIZE, share, nil, windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	if err := plainFile(h); err != nil {
+		windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// plainFile refuses a link, a directory and a file with a second name.
+func plainFile(h windows.Handle) error {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 || fi.NumberOfLinks != 1 {
+		return errors.New("not a plain file of its own (a link?)")
+	}
+	return nil
+}
+
 // ownerAndKind reads, through h, the owner and whether the object is a
 // reparse point (symlink, junction, mount point) and a directory.
 func ownerAndKind(h windows.Handle) (owner *windows.SID, reparse, dir bool, err error) {
@@ -574,6 +636,17 @@ func KillOtherInstances() int {
 		}
 	}
 	return n
+}
+
+// SystemExe is the path of a program of Windows' own (name with its .exe) in
+// the system folder: the service and the elevated steps do not take one from
+// PATH.
+func SystemExe(name string) string {
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		sys = `C:\Windows\System32`
+	}
+	return filepath.Join(sys, name)
 }
 
 // DeleteSoon deletes file, and then dir if nothing is left in it ("" for

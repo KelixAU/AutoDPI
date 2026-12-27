@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -277,8 +278,7 @@ func (a *app) handOver(path string) {
 		a.refresh()
 		return
 	}
-	cmd := exec.Command(path, "--restarted", "--open")
-	if err := cmd.Start(); err != nil {
+	if err := startAsUser(path, "--restarted", "--open"); err != nil {
 		a.refresh()
 		return
 	}
@@ -286,6 +286,63 @@ func (a *app) handOver(path string) {
 	windows.CloseHandle(trayMutex)
 	trayMutex = 0
 	a.quit()
+}
+
+var pGetShellWindow = user32.NewProc("GetShellWindow")
+
+// startAsUser starts the installed icon. An elevated setup would pass its
+// token on, and an elevated icon misses Explorer's restarts (UIPI drops
+// TaskbarCreated) and cannot be reached by the next unelevated start: then it
+// is started as a child of the desktop's shell, with that token. It works in
+// its own folder, or the unpacked one could not be deleted for the session.
+func startAsUser(path string, args ...string) error {
+	if windows.GetCurrentProcessToken().IsElevated() {
+		if shell, env, ok := shellParent(); ok {
+			cmd := exec.Command(path, args...)
+			cmd.Env, cmd.Dir = env, filepath.Dir(path)
+			cmd.SysProcAttr = &syscall.SysProcAttr{ParentProcess: syscall.Handle(shell)}
+			err := cmd.Start()
+			windows.CloseHandle(shell)
+			if err == nil {
+				return nil
+			}
+		}
+	}
+	cmd := exec.Command(path, args...)
+	cmd.Dir = filepath.Dir(path)
+	return cmd.Start()
+}
+
+// shellParent opens the desktop shell's process for use as a parent, with
+// the environment of its user; ok is false when there is no shell, it
+// cannot be opened (another account's, as with an administrator's password
+// typed at the prompt), or it runs elevated itself (UAC off).
+func shellParent() (windows.Handle, []string, bool) {
+	hwnd, _, _ := pGetShellWindow.Call()
+	var pid uint32
+	if hwnd != 0 {
+		_, _, _ = pGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	}
+	if pid == 0 {
+		return 0, nil, false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_CREATE_PROCESS|windows.PROCESS_DUP_HANDLE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, nil, false
+	}
+	var tok windows.Token
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		windows.CloseHandle(h)
+		return 0, nil, false
+	}
+	env, err := tok.Environ(false)
+	elevated := tok.IsElevated()
+	tok.Close()
+	if err != nil || elevated {
+		windows.CloseHandle(h)
+		return 0, nil, false
+	}
+	return h, env, true
 }
 
 // uninstall removes the service; with purge the learned lists and the logs
@@ -371,7 +428,10 @@ func runRemove(out string, purge bool) int {
 	service.OutFile = out
 	p := paths.Default()
 	if err := service.Uninstall(p, purge); err != nil {
-		_ = os.WriteFile(out, []byte(err.Error()), 0o600)
+		if f, ferr := sysx.OpenOutFile(out); ferr == nil { // not through a link: this runs elevated
+			_, _ = f.WriteString(err.Error())
+			f.Close()
+		}
 		return 1
 	}
 	selfcheck.Sweep(p.Support, 0)
@@ -400,7 +460,7 @@ func (a *app) trial() error {
 		return errors.New(i18n.T("AutoDPI zaten kurulu; deneme, kurmadan önce içindir", "AutoDPI is installed already; the trial is for before installing"))
 	}
 	log := filepath.Join(filepath.Dir(exe), "deneme.log")
-	_, err = ui.RunElevated(exe, commandLine("daemon", "--for", "5m", "-v", "--log-file", log), false)
+	_, err = ui.RunElevated(exe, commandLine("daemon", "--for", "5m", "--log-file", log), false)
 	if errors.Is(err, windows.ERROR_CANCELLED) {
 		return errors.New(i18n.T("yönetici izni verilmedi; deneme başlamadı", "administrator permission was not given; the trial did not start"))
 	}
@@ -436,14 +496,13 @@ func (a *app) stopTrial() error {
 func (a *app) brake() error {
 	const name = "restore-network.ps1"
 	var script string
-	for _, dir := range []string{filepath.Dir(a.self), paths.Default().Support} {
-		if dir == "" || dir == "." {
-			continue
-		}
+	if dir := filepath.Dir(a.self); dir != "" && dir != "." {
 		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
 			script = filepath.Join(dir, name)
-			break
 		}
+	}
+	if installed := filepath.Join(paths.Default().Support, name); script == "" && sysx.TrustedProgram(installed) == nil {
+		script = installed
 	}
 	if script == "" {
 		return errors.New(i18n.T("acil fren betiği (restore-network.ps1) bulunamadı", "the emergency brake script (restore-network.ps1) was not found"))
@@ -656,7 +715,10 @@ func (a *app) setupState() map[string]any {
 		name = report.Name()
 	}
 	installed := service.Describe() != ""
+	mine := loadSettings()
 	m := map[string]any{
+		"hide": mine.HideSites,
+		"star": starDue(mine.StarNext, time.Now()),
 		// Removing works without the program itself (removal).
 		"remove":    err == nil || sysx.TrustedProgram(service.TrayPath(paths.Default())) == nil,
 		"error":     last,

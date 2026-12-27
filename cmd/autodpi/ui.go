@@ -34,16 +34,19 @@ func runUI(args []string) {
 	withService := fs.Bool("with-service", false, i18n.T("servis durunca bu da kapansın (deneme çalıştırması için)", "stop when the service stops (for a trial run)"))
 	idle := fs.Duration("idle", 0, i18n.T("açık sekme kalmayınca kapan; hiçbir sekme bağlanmazsa bu kadar süre sonra (0: hiç)", "stop once no tab is open; if no tab connects, after this long (0: never)"))
 	parseFlags(fs, args)
+	noWords(fs)
 
 	p := paths.Default()
 	srv := ui.New(ui.NewToken(), p.Config, func(req ipc.Request, out any, timeout time.Duration) error {
 		return ipc.Call(p.Sock, req, out, timeout)
 	}, ui.SaveFile)
-	// The compact view's start button for an installed service that is not
-	// running (after the view's own shut-down button, say). Not for a scratch
-	// AUTODPI_HOME: the button would start the installed service, not that one.
-	if p.System && service.Describe() != "" {
-		srv.Tray = map[string]func() error{"start-service": ui.StartService}
+	// Starting, the emergency brake and removing, for an installed service.
+	// Not for a scratch AUTODPI_HOME: they would act on the installed service,
+	// not on that one. Installed is the plist on macOS: the emergency brake
+	// takes the job out of launchd, and a page opened after it still offers
+	// starting and removing.
+	if p.System && (service.Describe() != "" || service.Installed()) {
+		srv.Tray = ui.HostActions(p)
 	}
 	srv.Doctor = func() []ui.Check {
 		var out []ui.Check
@@ -73,8 +76,8 @@ func runUI(args []string) {
 	// page runs as the same user (the app starts it), never under sudo,
 	// where it would be root's preferences.
 	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
-		srv.MenuBar = menuBar
-		srv.SetMenuBar = setMenuBar
+		srv.Looks = menuBar
+		srv.SetLook = setMenuBar
 	}
 	srv.Report = func(ctx context.Context) (string, error) {
 		logs := []string{service.LogPath(p), service.LogPath(p) + ".1"}
@@ -82,7 +85,7 @@ func runUI(args []string) {
 			logs = append(logs, filepath.Join(filepath.Dir(self()), "deneme.log")) // the trial's, beside the program
 		}
 		if runtime.GOOS == "darwin" {
-			logs = append(logs, "/var/log/autodpi.crash.log")
+			logs = append(logs, "/var/log/autodpi.crash.log", "/var/log/autodpi-deneme.log")
 		}
 		return report.Write(ctx, filepath.Join(report.Dir(), report.Name()), self(), logs)
 	}
@@ -103,7 +106,8 @@ func runUI(args []string) {
 		// for a reload). Until a tab has held it (the browser still
 		// opening), the whole of --idle without a request.
 		go func() {
-			t := time.NewTicker(min(*idle/4, 5*time.Second))
+			// At least a millisecond: --idle 3ns made a zero ticker, a panic.
+			t := time.NewTicker(max(min(*idle/4, 5*time.Second), time.Millisecond))
 			defer t.Stop()
 			last := time.Now().Round(0) // the wall clock: the other one stands still in sleep
 			for {
@@ -149,8 +153,7 @@ func runUI(args []string) {
 
 	fmt.Printf(i18n.T("Arayüz: %s\nDurdurmak için Ctrl-C.\n", "Page: %s\nCtrl-C stops it.\n"), url)
 	if !*noOpen {
-		name, args := browserCommand(runtime.GOOS, url)
-		_ = exec.Command(name, args...).Start()
+		go openPage(url) // the listener is up already: the browser waits for Serve
 	}
 	if err := srv.Serve(ln); err != nil {
 		die(i18n.T("arayüz: %v", "page: %v"), err)
@@ -185,25 +188,42 @@ func serviceGone(ctx context.Context, status func() error, every time.Duration) 
 	}
 }
 
-// browserCommand opens url in the default browser. Windows has no
+// openPage opens url in the default browser.
+func openPage(url string) {
+	name, args, stdin := browserCommand(runtime.GOOS, url)
+	cmd := exec.Command(name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	// No second way with the address as an argument when this one fails: the
+	// address is printed, and the app that started the page opens it itself
+	// at the next press.
+	_ = cmd.Run()
+}
+
+// browserCommand is the program that opens url in the default browser, its
+// arguments and what it reads on its standard input. Windows has no
 // /usr/bin/open; rundll32 hands the URL to its registered handler (cmd /c
 // start would split it at &), by absolute path so PATH cannot substitute it.
-func browserCommand(goos, url string) (string, []string) {
+// On macOS every user of the computer can read another's command lines (ps),
+// and the address carries the page's key: it goes to osascript on its
+// standard input, where /usr/bin/open would have shown it to them.
+func browserCommand(goos, url string) (name string, args []string, stdin string) {
 	if goos == "windows" {
 		exe := "rundll32.exe"
 		if root := os.Getenv("SystemRoot"); root != "" {
 			exe = filepath.Join(root, "System32", exe)
 		}
-		return exe, []string{"url.dll,FileProtocolHandler", url}
+		return exe, []string{"url.dll,FileProtocolHandler", url}, ""
 	}
-	return "/usr/bin/open", []string{url}
+	return "/usr/bin/osascript", []string{"-"}, `open location "` + url + `"`
 }
 
-// The macOS app's preferences domain and the keys of its menu bar looks
-// (Store.swift colorIconKey, stateTextKey).
+// The macOS app's preferences domain and the keys of its looks (Store.swift
+// colorIconKey, stateTextKey, hideSitesKey).
 const appDomain = "com.autodpi.menubar"
 
-var menuBarKeys = map[string]string{"color": "colorIcon", "text": "stateText"}
+var menuBarKeys = map[string]string{"color": "colorIcon", "text": "stateText", "hide": "hideSites"}
 
 func menuBar() map[string]bool {
 	out := map[string]bool{}

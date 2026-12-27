@@ -2,9 +2,8 @@
 # (services, ACLs, the tray, the emergency brake script) compiles on a Mac but runs
 # nowhere there: this is where it does.
 #
-# Started by hand for now (Actions → Tests → Run workflow): the Windows tests
-# have never run before, and a push must not turn red for reasons that are
-# the tests' own. Once both jobs pass, add `push:` and `pull_request:` below.
+# Started by hand for now (Actions → Tests → Run workflow). To run them on every
+# change, add `push:` and `pull_request:` below.
 name: Tests
 
 on:

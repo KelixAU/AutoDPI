@@ -59,7 +59,7 @@ var nearlyInHome = []string{
 	"Library/Caches/com.autodpi.menubar ", "AutoDPI/f", "autodpi-rapor.zip", "Belgeler/Library/Caches/AutoDPI/f", "Şarkılar/ığüşöç İ.txt", "a\nb/c\nd", longName,
 }
 
-var oursInTemp = []string{"T/autodpi-config-123.json", "T/autodpi-lab-9/bin/ciadpi", "T/autodpi-lab-ı ş\n/f", "T/config.json.broken-20261210-100000"}
+var oursInTemp = []string{"T/autodpi-config-123.json", "T/autodpi-lab-9/bin/ciadpi", "T/autodpi-lab-ı ş\n/f", "T/config.json.broken-20261210-100000", "T/config.json.broken-20261210-100000-4182736451"}
 var nearlyInTemp = []string{"T/autodpi-config-1.json.bak", "T/Xautodpi-config-1.json", "T/autodpi-conf", "T/config.json.broken-20261210-10000", "T/config.json.broken-20261210-1000000",
 	"T/config.json.broken-2026121a-100000", "T/config.json", "C/autodpi-lab-1/f", "T/sub/autodpi-lab-1/f", "autodpi-config-1.json"}
 

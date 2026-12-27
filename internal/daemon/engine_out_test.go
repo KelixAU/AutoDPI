@@ -107,6 +107,15 @@ func TestCiadpiOutTakesItsSitesOffTheList(t *testing.T) {
 	if l := line(); !strings.Contains(l, "ciadpi is not running") {
 		t.Fatalf("status line %q", l)
 	}
+	// On a network without a site for ciadpi there is nothing to say: it is not
+	// meant to run there.
+	f.set(func(f *fakeSys) { f.net.Key = "asn:2" })
+	d.applyList()
+	if l := line(); l != "" {
+		t.Fatalf("says %q where nothing is listed for ciadpi", l)
+	}
+	f.set(func(f *fakeSys) { f.net.Key = key })
+	d.applyList()
 	// The store still knows which engine opened them.
 	for _, e := range d.st.List(key) {
 		if e.Domain == "two-site.net" && e.Engine != "ciadpi" {

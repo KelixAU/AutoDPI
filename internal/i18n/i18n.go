@@ -90,15 +90,9 @@ func resolve(prev, hadPrev bool) bool {
 	return System() == "tr"
 }
 
-// Configured returns the language config.json sets ("tr", "en"), or "" for
-// the system's.
-func Configured() string {
-	l, _ := configured()
-	return l
-}
-
-// configured is Configured, with ok false when the file is there but could
-// not be read or parsed (as against missing: the system's language then).
+// configured returns the language config.json sets ("tr", "en"), or "" for
+// the system's, with ok false when the file is there but could not be read
+// or parsed (as against missing: the system's language then).
 func configured() (lang string, ok bool) {
 	b, err := os.ReadFile(paths.Default().Config)
 	if errors.Is(err, fs.ErrNotExist) {

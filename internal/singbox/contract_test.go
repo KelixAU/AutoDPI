@@ -150,16 +150,12 @@ func TestEveryOptionCombinationIsAccepted(t *testing.T) {
 	all := []Engine{
 		{Name: "tlsrec", Kind: TLSRecord, Port: 21081}, {Name: "ciadpi", Kind: Socks, Port: 21082},
 		{Name: "tlsspoof", Kind: TLSSpoof, Port: 21083}, {Name: "tlsfrag", Kind: TLSSegment, Port: 21084},
-		{Name: "warp", Kind: WireGuard, Port: 21085},
+		{Name: "warp", Kind: Socks, Port: 21085},
 	}
 	for _, e := range all {
 		if err := WriteRuleSet(dir, e.Name, nil); err != nil {
 			t.Fatal(err)
 		}
-	}
-	wg := &WireGuardProfile{
-		PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		Addresses: []string{"172.16.0.2/32"}, MTU: 1280, Endpoint: "engage.cloudflareclient.com", Port: 2408,
 	}
 	engineSets := map[string][]Engine{
 		"default": all[:3], "all": all,
@@ -180,26 +176,20 @@ func TestEveryOptionCombinationIsAccepted(t *testing.T) {
 					for _, doh := range resolvers {
 						for _, local := range []string{"", "192.168.1.1"} {
 							for _, strict := range bools {
-								// A dimension of its own. Alternating it with the
-								// job number tied it to the innermost loop, and the
-								// Windows default (strict route with ipv4_only) was
-								// never among the combinations.
-								for _, v4only := range bools {
+								{
 									if !tun && (v6 || strict) {
 										continue // TUN-only options
 									}
-									// The daemon sets these two independently: the name-only
-									// strategy from the settings, the capture from the network.
-									o := Options{Engines: set, ObserverPort: 21080, RuleDir: dir, WireGuard: wg,
-										Tun: tun, IPv6: v6, IPv4Only: v4only, BlockQUIC: quic, DoH: doh, StrictRoute: strict}
+									o := Options{Engines: set, ObserverPort: 21080, RuleDir: dir,
+										Tun: tun, IPv6: v6, BlockQUIC: quic, DoH: doh, StrictRoute: strict}
 									if !tun {
 										o.TestPort = 21090
 									}
 									if local != "" {
 										o.LocalDNS, o.LocalSuffixes = local, []string{"lan", "corp"}
 									}
-									jobs = append(jobs, job{fmt.Sprintf("%s tun=%v v6=%v quic=%v doh=%d local=%v strict=%v v4only=%v",
-										setName, tun, v6, quic, len(doh), local != "", strict, v4only), o})
+									jobs = append(jobs, job{fmt.Sprintf("%s tun=%v v6=%v quic=%v doh=%d local=%v strict=%v",
+										setName, tun, v6, quic, len(doh), local != "", strict), o})
 								}
 							}
 						}
@@ -295,7 +285,7 @@ func TestTheBuildHoldsNothingElse(t *testing.T) {
 		c["inbounds"] = append(c["inbounds"].([]any), map[string]any{"type": typ, "tag": "x"})
 		refused("inbound "+typ, "unknown inbound type", c)
 	}
-	for _, typ := range []string{"tailscale", "openvpn", "openconnect"} {
+	for _, typ := range []string{"wireguard", "tailscale", "openvpn", "openconnect"} {
 		c := base()
 		c["endpoints"] = []any{map[string]any{"type": typ, "tag": "x"}}
 		refused("endpoint "+typ, "unknown endpoint type", c)

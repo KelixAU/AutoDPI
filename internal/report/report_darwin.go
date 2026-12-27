@@ -19,6 +19,6 @@ func system() []sysCmd {
 
 func chownLike(file string, dir os.FileInfo) {
 	if st, ok := dir.Sys().(*syscall.Stat_t); ok {
-		_ = os.Chown(file, int(st.Uid), int(st.Gid))
+		_ = os.Lchown(file, int(st.Uid), int(st.Gid)) // the file itself, never a link's target
 	}
 }

@@ -1,0 +1,34 @@
+AutoDPI's change to byedpi 0.17.3 (ciadpi): keepalives on the connections to
+the servers, after a minute without traffic.
+
+A program's own keepalives end at the proxy in front of the server, so a
+quiet connection (a chat, SSH) sends nothing at all, and a phone's hotspot or
+a carrier drops such a connection after a few minutes without telling anyone.
+A connection that has no keepalive because the option is refused is used as
+it was before.
+
+Applied by scripts/build-byedpi.sh.
+
+diff --git a/proxy.c b/proxy.c
+--- a/proxy.c
++++ b/proxy.c
+@@ -429,7 +429,19 @@
+         uniperror("setsockopt TCP_NODELAY");
+         close(sfd);
+         return -1;
++    }
++    #if defined(TCP_KEEPALIVE) || defined(TCP_KEEPIDLE)
++    #ifdef TCP_KEEPIDLE
++    int idle_opt = TCP_KEEPIDLE;
++    #else
++    int idle_opt = TCP_KEEPALIVE; /* macOS */
++    #endif
++    int idle = 60;
++    if (setsockopt(sfd, SOL_SOCKET, SO_KEEPALIVE, (char *)&one, sizeof(one))
++            || setsockopt(sfd, IPPROTO_TCP, idle_opt, (char *)&idle, sizeof(idle))) {
++        uniperror("setsockopt keepalive");
+     }
++    #endif
+     if (LOG_ENABLED) {
+         INIT_ADDR_STR((*dst));
+         LOG(LOG_S, "new conn: fd=%d, pair=%d, addr=%s:%d\n", 

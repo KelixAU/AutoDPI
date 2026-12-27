@@ -3,6 +3,7 @@ package daemon
 import (
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // The service words its states and events in English, once, where they
@@ -26,73 +27,100 @@ type wording struct {
 	en string // empty: the English text stays as it is
 }
 
-var wordings = []wording{
-	// states
-	{re: regexp.MustCompile(`(?s)^capture disabled \(--no-tun\)$`), tr: "yakalama kapalı (--no-tun)"},
-	{re: regexp.MustCompile(`(?s)^(.+) is running and rewrites the same packets; capture released$`), tr: "$1 çalışıyor ve aynı paketleri değiştiriyor; yakalama bırakıldı"},
-	{re: regexp.MustCompile(`(?s)^(.+) is running and rewrites the same packets; engages once it is closed$`), tr: "$1 çalışıyor ve aynı paketleri değiştiriyor; o kapatılınca devreye girer"},
-	{re: regexp.MustCompile(`(?s)^no default route; capture released$`), tr: "internet bağlantısı yok; yakalama bırakıldı", en: "no internet connection; capture released"},
-	{re: regexp.MustCompile(`(?s)^no default route; the capture waits for it to come back$`), tr: "internet bağlantısı yok; gelince kaldığı yerden sürer", en: "no internet connection; it carries on once the connection is back"},
-	{re: regexp.MustCompile(`(?s)^no default route$`), tr: "internet bağlantısı yok", en: "no internet connection"},
-	{re: regexp.MustCompile(`(?s)^sing-box is not up yet; traffic is untouched meanwhile$`), tr: "yakalama henüz hazır değil; bu sırada trafiğe dokunulmuyor", en: "the capture is not up yet; traffic is untouched meanwhile"},
-	{re: regexp.MustCompile(`(?s)^another tunnel owns the traffic \((.+)\); capture released$`), tr: "trafiği başka bir tünel (VPN) yönetiyor ($1); yakalama bırakıldı", en: "another tunnel (a VPN) owns the traffic ($1); capture released"},
-	{re: regexp.MustCompile(`(?s)^another tunnel owns the traffic \((.+)\); engages once it is gone$`), tr: "trafiği başka bir tünel (VPN) yönetiyor ($1); o kapanınca devreye girer", en: "another tunnel (a VPN) owns the traffic ($1); engages once it is gone"},
-	{re: regexp.MustCompile(`(?s)^verifying the capture before taking over DNS$`), tr: "DNS devralınmadan önce yakalama doğrulanıyor"},
-	{re: regexp.MustCompile(`(?s)^capture starting$`), tr: "yakalama başlıyor"},
-	{re: regexp.MustCompile(`(?s)^capture released earlier; next attempt in (\S+)$`), tr: "yakalama daha önce bırakıldı; sonraki deneme $1 sonra"},
-	// The connection, not the capture: every resolver unreachable around it.
-	{re: regexp.MustCompile(`(?s)^not engaging, health check failed: DoH \(all resolvers\).*$`),
-		tr: "devreye girmiyor: DNS sunucularına (DoH) bu ağdan ulaşılamıyor; bağlantı yanıt vermiyor ya da ağ bunu engelliyor",
-		en: "not engaging: the DNS servers (DoH) cannot be reached from this network; the connection is not answering or the network blocks them"},
-	{re: regexp.MustCompile(`(?s)^not engaging, health check failed: (.*)$`), tr: "devreye girmiyor, bağlantı denetimi geçmedi: $1"},
-	{re: regexp.MustCompile(`(?s)^fail-open: checks failing for (\S+): DoH \(all resolvers\).*; capture released, retry in (\S+)$`),
-		tr: "internet bağlantısı $1 boyunca yanıt vermedi; yakalama bırakıldı, $2 sonra yeniden denenecek",
-		en: "the internet connection gave no answer for $1; capture released, retry in $2"},
-	{re: regexp.MustCompile(`(?s)^fail-open: checks failing for (\S+): (.*); capture released, retry in (\S+)$`),
-		tr: "bağlantı denetimi $1 boyunca geçmedi ($2); yakalama bırakıldı, $3 sonra yeniden denenecek",
-		en: "the checks failed for $1 ($2); capture released, retry in $3"},
-	{re: regexp.MustCompile(`(?s)^sing-box did not bring the capture up in (\S+); capture released, retry in (\S+)$`),
-		tr: "yakalama $1 içinde açılamadı; yakalama bırakıldı, $2 sonra yeniden denenecek",
-		en: "the capture did not come up in $1; capture released, retry in $2"},
-	{re: regexp.MustCompile(`(?s)^(.*); capture released, retry in (\S+)$`), tr: "$1; yakalama bırakıldı, $2 sonra yeniden denenecek"},
-	{re: regexp.MustCompile(`(?s)^(.*); next attempt in (\S+)$`), tr: "$1; sonraki deneme $2 sonra"},
-	{re: regexp.MustCompile(`(?s)^(.*); retry in (\S+)$`), tr: "$1; $2 sonra yeniden denenecek"},
+// Compiled when a text is first put across, not when the program starts: the
+// guard and every command are this same program, and the table cost each of
+// them 0.7 MB of memory and its compile time for texts they never show.
+var wordings = sync.OnceValue(wordingTable)
 
-	// events
-	{re: regexp.MustCompile(`(?s)^manual$`), tr: "elle"},
-	{re: regexp.MustCompile(`(?s)^requested$`), tr: "istendi"},
-	{re: regexp.MustCompile(`(?s)^an engine's port changed, restarting capture$`), tr: "bir motorun portu değişti, yakalama yeniden başlatılıyor"},
-	{re: regexp.MustCompile(`(?s)^gateway changed \((.*)\), restarting capture$`), tr: "ağ geçidi değişti ($1), yakalama yeniden başlatılıyor"},
-	{re: regexp.MustCompile(`(?s)^network IPv6 changed \(true\), restarting capture$`), tr: "ağda IPv6 açıldı, yakalama yeniden başlatılıyor"},
-	{re: regexp.MustCompile(`(?s)^network IPv6 changed \(false\), restarting capture$`), tr: "ağda IPv6 kapandı, yakalama yeniden başlatılıyor"},
-	{re: regexp.MustCompile(`(?s)^TUN on, IPv4 only · network (.*)$`), tr: "TUN açık, yalnızca IPv4 · ağ $1"},
-	{re: regexp.MustCompile(`(?s)^TUN on, (.*) · network (.*)$`), tr: "TUN açık, $1 · ağ $2"},
-	{re: regexp.MustCompile(`(?s)^(.*) · network (.*)$`), tr: "$1 · ağ $2"},
-	{re: regexp.MustCompile(`(?s)^TUN off$`), tr: "TUN kapalı"},
-	{re: regexp.MustCompile(`(?s)^system resolver -> (\S+), answered by DoH$`), tr: "sistem DNS'i → $1, yanıtlar DoH ile"},
-	{re: regexp.MustCompile(`(?s)^engine (\S+)$`), tr: "motor: $1"},
-	{re: regexp.MustCompile(`(?s)^real path works again$`), tr: "doğrudan yol yeniden çalışıyor"},
-	{re: regexp.MustCompile(`(?s)^(\S+) no longer opens it, now (\S+)$`), tr: "$1 artık açmıyor, şimdi $2"},
-	{re: regexp.MustCompile(`(?s)^(\S+) opens it only with TLS 1.3, now (\S+)$`), tr: "$1 yalnızca TLS 1.3 ile açıyor, şimdi $2"},
-	{re: regexp.MustCompile(`(?s)^(\d+) auto entries removed \(all networks: true\)$`), tr: "$1 otomatik kayıt silindi (bütün ağlarda)"},
-	{re: regexp.MustCompile(`(?s)^(\d+) auto entries removed \(all networks: false\)$`), tr: "$1 otomatik kayıt silindi (bu ağda)"},
-	{re: regexp.MustCompile(`(?s)^updated from (\S+)$`), tr: "$1 sürümünden güncellendi"},
-	{re: regexp.MustCompile(`(?s)^rolled back to (\S+)$`), tr: "$1 sürümüne geri dönüldü"},
-	{re: regexp.MustCompile(`(?s)^could not go back to (\S+): (.*)$`), tr: "$1 sürümüne geri dönülemedi: $2"},
-	{re: regexp.MustCompile(`(?s)^the download does not match the release's signature(: .*)?$`), tr: "indirilen dosya sürümün imzasıyla uyuşmuyor"},
-	{re: regexp.MustCompile(`(?s)^the new version failed its self test: (.*)$`), tr: "yeni sürüm bu bilgisayardaki denetimden geçemedi: $1"},
-	{re: regexp.MustCompile(`(?s)^the new version's self test did not finish in 2 minutes$`), tr: "yeni sürümün denetimi 2 dakikada bitmedi"},
-	{re: regexp.MustCompile(`(?s)^the new version's self test could not run: (.*)$`), tr: "yeni sürüm denetlenemedi: $1"},
-	{re: regexp.MustCompile(`(?s)^the downloaded version is gone(: .*)?$`), tr: "indirilen sürüm yerinde değil"},
-	{re: regexp.MustCompile(`(?s)^the update was only partly put in place(: .*)?$`), tr: "güncelleme yalnızca kısmen yerine kondu"},
-	{re: regexp.MustCompile(`(?s)^the last update is still being confirmed$`), tr: "son güncelleme hâlâ doğrulanıyor"},
-	{re: regexp.MustCompile(`(?s)^(\S+): the download stood still for (\S+)$`), tr: "$1: indirme $2 boyunca ilerlemedi"},
-	{re: regexp.MustCompile(`(?s)^the new version stopped again and again$`), tr: "yeni sürüm üst üste durdu"},
-	{re: regexp.MustCompile(`(?s)^the new version was taken back$`), tr: "yeni sürüm geri alındı"},
-	{re: regexp.MustCompile(`(?s)^installing, restarting$`), tr: "kuruluyor, yeniden başlatılıyor"},
-	{re: regexp.MustCompile(`(?s)^install failed: (.*)$`), tr: "kurulamadı: $1"},
-	{re: regexp.MustCompile(`(?s)^install interrupted, restarting to settle it: (.*)$`), tr: "kurulum yarıda kaldı, tamamlamak için yeniden başlatılıyor: $1"},
-	{re: regexp.MustCompile(`(?s)^install interrupted and the program is not at its place yet; trying again shortly: (.*)$`), tr: "kurulum yarıda kaldı ve program henüz yerinde değil; birazdan yeniden denenecek: $1"},
+func wordingTable() []wording {
+	return []wording{
+		// states
+		{re: regexp.MustCompile(`(?s)^capture disabled \(--no-tun\)$`), tr: "yakalama kapalı (--no-tun)"},
+		{re: regexp.MustCompile(`(?s)^(.+) is running and rewrites the same packets; capture released$`), tr: "$1 çalışıyor ve aynı paketleri değiştiriyor; yakalama bırakıldı"},
+		{re: regexp.MustCompile(`(?s)^(.+) is running and rewrites the same packets; engages once it is closed$`), tr: "$1 çalışıyor ve aynı paketleri değiştiriyor; o kapatılınca devreye girer"},
+		{re: regexp.MustCompile(`(?s)^no default route; capture released$`), tr: "internet bağlantısı yok; yakalama bırakıldı", en: "no internet connection; capture released"},
+		{re: regexp.MustCompile(`(?s)^no default route; the capture waits for it to come back$`), tr: "internet bağlantısı yok; gelince kaldığı yerden sürer", en: "no internet connection; it carries on once the connection is back"},
+		{re: regexp.MustCompile(`(?s)^no default route$`), tr: "internet bağlantısı yok", en: "no internet connection"},
+		{re: regexp.MustCompile(`(?s)^sing-box is not up yet; traffic is untouched meanwhile$`), tr: "yakalama henüz hazır değil; bu sırada trafiğe dokunulmuyor", en: "the capture is not up yet; traffic is untouched meanwhile"},
+		{re: regexp.MustCompile(`(?s)^another tunnel owns the traffic \((.+)\); capture released$`), tr: "trafiği başka bir tünel (VPN) yönetiyor ($1); yakalama bırakıldı", en: "another tunnel (a VPN) owns the traffic ($1); capture released"},
+		{re: regexp.MustCompile(`(?s)^another tunnel owns the traffic \((.+)\); engages once it is gone$`), tr: "trafiği başka bir tünel (VPN) yönetiyor ($1); o kapanınca devreye girer", en: "another tunnel (a VPN) owns the traffic ($1); engages once it is gone"},
+		{re: regexp.MustCompile(`(?s)^verifying the capture before taking over DNS$`), tr: "DNS devralınmadan önce yakalama doğrulanıyor"},
+		{re: regexp.MustCompile(`(?s)^capture starting$`), tr: "yakalama başlıyor"},
+		{re: regexp.MustCompile(`(?s)^capture released earlier; next attempt in (\S+)$`), tr: "yakalama daha önce bırakıldı; sonraki deneme $1 sonra"},
+		// The connection, not the capture: every resolver unreachable around it.
+		{re: regexp.MustCompile(`(?s)^not engaging, health check failed: DoH \(all resolvers\).*$`),
+			tr: "devreye girmiyor: DNS sunucularına (DoH) bu ağdan ulaşılamıyor; bağlantı yanıt vermiyor ya da ağ bunu engelliyor",
+			en: "not engaging: the DNS servers (DoH) cannot be reached from this network; the connection is not answering or the network blocks them"},
+		{re: regexp.MustCompile(`^not engaging, health check failed: the network's login page is waiting$`),
+			tr: "bu ağın giriş sayfası bekliyor: tarayıcıda giriş yapın, AutoDPI ardından kendiliğinden devreye girer",
+			en: "this network's login page is waiting: log in with your browser, AutoDPI engages by itself after that"},
+		{re: regexp.MustCompile(`(?s)^not engaging, health check failed: (.*)$`), tr: "devreye girmiyor, bağlantı denetimi geçmedi: $1"},
+		{re: regexp.MustCompile(`(?s)^fail-open: checks failing for (\S+): DoH \(all resolvers\).*; capture released, retry in (\S+)$`),
+			tr: "internet bağlantısı $1 boyunca yanıt vermedi; yakalama bırakıldı, $2 sonra yeniden denenecek",
+			en: "the internet connection gave no answer for $1; capture released, retry in $2"},
+		{re: regexp.MustCompile(`(?s)^fail-open: checks failing for (\S+): (.*); capture released, retry in (\S+)$`),
+			tr: "bağlantı denetimi $1 boyunca geçmedi ($2); yakalama bırakıldı, $3 sonra yeniden denenecek",
+			en: "the checks failed for $1 ($2); capture released, retry in $3"},
+		{re: regexp.MustCompile(`(?s)^sing-box did not bring the capture up in (\S+); capture released, retry in (\S+)$`),
+			tr: "yakalama $1 içinde açılamadı; yakalama bırakıldı, $2 sonra yeniden denenecek",
+			en: "the capture did not come up in $1; capture released, retry in $2"},
+		{re: regexp.MustCompile(`^nothing gets through the capture, a firewall or antivirus may be blocking it; capture released, retry in (\S+)$`),
+			tr: "yakalamadan hiçbir şey geçmiyor, bir güvenlik duvarı ya da antivirüs engelliyor olabilir; $1 sonra yeniden denenecek (hemen denemek için duraklatıp sürdürün)",
+			en: "nothing gets through the capture, a firewall or antivirus may be blocking it; retry in $1 (pause and resume to try now)"},
+		{re: regexp.MustCompile(`(?s)^sing-box does not start: (.*); capture released, retry in (\S+)$`),
+			tr: "yakalama programı (sing-box) başlamıyor: $1; $2 sonra yeniden denenecek"},
+		{re: regexp.MustCompile(`^sing-box stopped by itself; capture released, retry in (\S+)$`),
+			tr: "yakalama programı (sing-box) kendiliğinden durdu; $1 sonra yeniden denenecek"},
+		{re: regexp.MustCompile(`(?s)^(.*); capture released, retry in (\S+)$`), tr: "$1; yakalama bırakıldı, $2 sonra yeniden denenecek"},
+		{re: regexp.MustCompile(`(?s)^(.*); next attempt in (\S+)$`), tr: "$1; sonraki deneme $2 sonra"},
+		{re: regexp.MustCompile(`(?s)^(.*); retry in (\S+)$`), tr: "$1; $2 sonra yeniden denenecek"},
+
+		// events
+		{re: regexp.MustCompile(`(?s)^manual$`), tr: "elle"},
+		{re: regexp.MustCompile(`(?s)^requested$`), tr: "istendi"},
+		{re: regexp.MustCompile(`^on: WARP's local proxy \(port (\d+)\) is the last engine$`), tr: "açıldı: WARP'ın yerel proxy'si (port $1) son motor"},
+		{re: regexp.MustCompile(`^found: WARP's local proxy \(port (\d+)\) was added as the last engine$`), tr: "bulundu: WARP'ın yerel proxy'si (port $1) son motor olarak eklendi"},
+		{re: regexp.MustCompile(`^off$`), tr: "kapatıldı"},
+		{re: regexp.MustCompile(`^the list file could not be read and was set aside; the list starts empty$`), tr: "liste dosyası okunamadı ve kenara alındı; liste boş başlıyor"},
+		{re: regexp.MustCompile(`(?s)^an engine's port changed, restarting capture$`), tr: "bir motorun portu değişti, yakalama yeniden başlatılıyor"},
+		{re: regexp.MustCompile(`(?s)^gateway changed \((.*)\), restarting capture$`), tr: "ağ geçidi değişti ($1), yakalama yeniden başlatılıyor"},
+		{re: regexp.MustCompile(`(?s)^network IPv6 changed \(true\), restarting capture$`), tr: "ağda IPv6 açıldı, yakalama yeniden başlatılıyor"},
+		{re: regexp.MustCompile(`(?s)^network IPv6 changed \(false\), restarting capture$`), tr: "ağda IPv6 kapandı, yakalama yeniden başlatılıyor"},
+		{re: regexp.MustCompile(`(?s)^TUN on, IPv4 only · network (.*)$`), tr: "TUN açık, yalnızca IPv4 · ağ $1"},
+		{re: regexp.MustCompile(`(?s)^TUN on, (.*) · network (.*)$`), tr: "TUN açık, $1 · ağ $2"},
+		{re: regexp.MustCompile(`(?s)^(.*) · network (.*)$`), tr: "$1 · ağ $2"},
+		{re: regexp.MustCompile(`^(\S+) via (\S+)$`), tr: "$1, ağ geçidi $2"}, // a network not identified yet (netid)
+		{re: regexp.MustCompile(`(?s)^TUN off$`), tr: "TUN kapalı"},
+		{re: regexp.MustCompile(`(?s)^system resolver -> (\S+), answered by DoH$`), tr: "sistem DNS'i → $1, yanıtlar DoH ile"},
+		{re: regexp.MustCompile(`(?s)^engine (\S+)$`), tr: "motor: $1"},
+		{re: regexp.MustCompile(`(?s)^real path works again$`), tr: "doğrudan yol yeniden çalışıyor"},
+		{re: regexp.MustCompile(`(?s)^(\S+) opens it and comes before (\S+)$`), tr: "$1 açıyor ve sırada $2 motorundan önce"},
+		{re: regexp.MustCompile(`(?s)^(\S+) no longer opens it, now (\S+)$`), tr: "$1 artık açmıyor, şimdi $2"},
+		{re: regexp.MustCompile(`(?s)^(\S+) opens it only with TLS 1.3, now (\S+)$`), tr: "$1 yalnızca TLS 1.3 ile açıyor, şimdi $2"},
+		{re: regexp.MustCompile(`(?s)^(\d+) auto entries removed \(all networks: true\)$`), tr: "$1 otomatik kayıt silindi (bütün ağlarda)"},
+		{re: regexp.MustCompile(`(?s)^(\d+) auto entries removed \(all networks: false\)$`), tr: "$1 otomatik kayıt silindi (bu ağda)"},
+		{re: regexp.MustCompile(`(?s)^updated from (\S+)$`), tr: "$1 sürümünden güncellendi"},
+		{re: regexp.MustCompile(`(?s)^rolled back to (\S+)$`), tr: "$1 sürümüne geri dönüldü"},
+		{re: regexp.MustCompile(`(?s)^could not go back to (\S+): (.*)$`), tr: "$1 sürümüne geri dönülemedi: $2"},
+		{re: regexp.MustCompile(`(?s)^the download does not match the release's signature(: .*)?$`), tr: "indirilen dosya sürümün imzasıyla uyuşmuyor"},
+		{re: regexp.MustCompile(`(?s)^the new version failed its self test: (.*)$`), tr: "yeni sürüm bu bilgisayardaki denetimden geçemedi: $1"},
+		{re: regexp.MustCompile(`(?s)^the new version's self test did not finish in 2 minutes$`), tr: "yeni sürümün denetimi 2 dakikada bitmedi"},
+		{re: regexp.MustCompile(`(?s)^the new version's self test could not run: (.*)$`), tr: "yeni sürüm denetlenemedi: $1"},
+		{re: regexp.MustCompile(`(?s)^the downloaded version is gone(: .*)?$`), tr: "indirilen sürüm yerinde değil"},
+		{re: regexp.MustCompile(`(?s)^the update was only partly put in place(: .*)?$`), tr: "güncelleme yalnızca kısmen yerine kondu"},
+		{re: regexp.MustCompile(`(?s)^(\S+): the download stood still for (\S+)$`), tr: "$1: indirme $2 boyunca ilerlemedi"},
+		{re: regexp.MustCompile(`(?s)^(\S+): no answer for (\S+)$`), tr: "$1: $2 boyunca yanıt gelmedi"},
+		{re: regexp.MustCompile(`(?s)^the new version stopped again and again$`), tr: "yeni sürüm üst üste durdu"},
+		{re: regexp.MustCompile(`(?s)^the new version was taken back$`), tr: "yeni sürüm geri alındı"},
+		{re: regexp.MustCompile(`(?s)^installing, restarting$`), tr: "kuruluyor, yeniden başlatılıyor"},
+		{re: regexp.MustCompile(`(?s)^install failed: (.*)$`), tr: "kurulamadı: $1"},
+		{re: regexp.MustCompile(`(?s)^download failed: (.*)$`), tr: "indirilemedi: $1"},
+		// A download's own errors: the line broke, or the disk is full.
+		{re: regexp.MustCompile(`(?s)^(?:unexpected EOF|read tcp .*)$`), tr: "bağlantı yarıda koptu; yeniden deneyin", en: "the connection broke off; try again"},
+		{re: regexp.MustCompile(`(?s)^\S.*: (?:no space left on device|There is not enough space on the disk\.)$`), tr: "disk dolu", en: "the disk is full"},
+		{re: regexp.MustCompile(`(?s)^install interrupted, restarting to settle it: (.*)$`), tr: "kurulum yarıda kaldı, tamamlamak için yeniden başlatılıyor: $1"},
+		{re: regexp.MustCompile(`(?s)^install interrupted and the program is not at its place yet; trying again shortly: (.*)$`), tr: "kurulum yarıda kaldı ve program henüz yerinde değil; birazdan yeniden denenecek: $1"},
+	}
 }
 
 // An attempt's summary ("via tlsrec, direct reset 7608ms, tlsrec closed
@@ -130,7 +158,7 @@ func worded(detail string, turkish bool) string {
 	if detail == "" {
 		return ""
 	}
-	for _, w := range wordings {
+	for _, w := range wordings() {
 		m := w.re.FindStringSubmatchIndex(detail)
 		if m == nil {
 			continue
@@ -152,7 +180,10 @@ func worded(detail string, turkish bool) string {
 				continue
 			}
 			part := detail[m[i*2]:m[i*2+1]]
-			tmpl = strings.ReplaceAll(tmpl, "$"+string(rune('0'+i)), strings.ReplaceAll(worded(part, true), "$", "$$"))
+			if part != detail { // a pattern that is one group would go round for ever
+				part = worded(part, true)
+			}
+			tmpl = strings.ReplaceAll(tmpl, "$"+string(rune('0'+i)), strings.ReplaceAll(part, "$", "$$"))
 		}
 		return strings.ReplaceAll(tmpl, "$$", "$")
 	}

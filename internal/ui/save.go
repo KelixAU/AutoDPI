@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -19,7 +20,7 @@ import (
 )
 
 // MergeConfig applies in over the existing config file, keeping every key the
-// page does not edit (ciadpi_args, warp_profile, ...), and validates the result
+// page does not edit (warp_proxy_port, warp_off, ...), and validates the result
 // with the same rules the daemon uses. It returns the JSON to write.
 //
 // An existing file the service cannot use (it does not parse, or holds a
@@ -31,11 +32,12 @@ func MergeConfig(path string, in Settings) ([]byte, error) {
 	raw := map[string]json.RawMessage{}
 	var had []string       // the local_domains the file already holds
 	var hadDirect []string // and its direct_domains
+	var hadWarp bool       // WARP's local proxy is an engine: the switch's, not this form's
 	if b, err := os.ReadFile(path); err == nil {
 		if cur, perr := config.Parse(b); perr != nil || json.Unmarshal(b, &raw) != nil {
 			raw = map[string]json.RawMessage{}
 		} else {
-			had, hadDirect = cur.LocalDomains, cur.DirectDomains
+			had, hadDirect, hadWarp = cur.LocalDomains, cur.DirectDomains, cur.WarpProxy()
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -53,7 +55,16 @@ func MergeConfig(path string, in Settings) ([]byte, error) {
 	if in.SpoofSNI != "" && !config.ValidSNI(in.SpoofSNI) {
 		return nil, fmt.Errorf(i18n.T("sahte SNI %q bir alan adı değil (ör. www.google.com)", "the decoy SNI %q is not a host name (for example www.google.com)"), in.SpoofSNI)
 	}
-	set("engines", in.Engines)
+	if !hadWarp && slices.Contains(in.Engines, "warp") {
+		// Not the form's to turn on: it needs the WARP app's proxy, which the
+		// switch on its own row sets up.
+		return nil, errors.New(i18n.T("warp motoru buradan açılmaz; WARP satırındaki düğmeyi kullanın", "the warp engine is not switched on here; use the switch on the WARP row"))
+	}
+	if hadWarp && !slices.Contains(in.Engines, "warp") && len(in.Engines) > 0 {
+		// A page opened before the service added WARP does not know of it.
+		in.Engines = append(slices.Clone(in.Engines), "warp")
+	}
+	set("engines", config.TunnelLast(in.Engines)) // the tunnel carries what nothing else opens: see TunnelLast
 	set("spoof_sni", in.SpoofSNI)
 	set("dns_takeover", in.DNSTakeover)
 	set("block_quic", in.BlockQUIC)
@@ -154,10 +165,18 @@ func Unusable(path string) []byte {
 func KeepOld(path string, old []byte) string {
 	name := filepath.Base(path) + ".broken-" + time.Now().Format("20060102-150405")
 	for _, dir := range []string{filepath.Dir(path), os.TempDir()} {
-		f := filepath.Join(dir, name)
-		if os.WriteFile(f, old, 0o600) == nil {
-			return f
+		// A new file only (CreateTemp): the temporary folder may be the
+		// shared /tmp, where another account can put a link under a name it
+		// can guess, and the copy would go over whatever that points at.
+		f, err := os.CreateTemp(dir, name+"-*")
+		if err != nil {
+			continue
 		}
+		_, err = f.Write(old)
+		if cerr := f.Close(); err == nil && cerr == nil {
+			return f.Name()
+		}
+		os.Remove(f.Name())
 	}
 	return ""
 }
@@ -253,28 +272,56 @@ var errAdminCancelled = errors.New("administrator prompt cancelled")
 
 // runAdminScript runs a `do shell script ... with administrator privileges`
 // AppleScript. A declined prompt (osascript error -128) is errAdminCancelled;
-// any other failure is what osascript wrote to stderr.
+// any other failure is what the command itself said (plainError).
 func runAdminScript(script string) error {
 	var stderr bytes.Buffer
 	cmd := exec.Command("/usr/bin/osascript", "-e", script)
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
-		if strings.Contains(msg, "-128") {
+		// osascript's own last word, "User canceled. (-128)": the number
+		// anywhere in what the command itself wrote is not a declined prompt.
+		if strings.HasSuffix(msg, "(-128)") {
 			return errAdminCancelled
 		}
-		return errors.New(msg)
+		return errors.New(plainError(msg))
 	}
 	return nil
+}
+
+var osascriptNumber = regexp.MustCompile(` \(-?\d+\)$`)
+
+// plainError is what osascript reports, down to what the command said: without
+// "0:123: execution error: " in front and the number behind and, of a program's
+// output (osascript joins its lines with \r), from its last "error: " on. As
+// the menu bar app words the same failures (Store.swift plainError).
+func plainError(msg string) string {
+	if _, said, ok := strings.Cut(msg, "execution error: "); ok {
+		msg = osascriptNumber.ReplaceAllString(said, "")
+	}
+	msg = strings.ReplaceAll(msg, "\r", "\n")
+	for _, p := range []string{"hata: ", "error: "} {
+		if i := strings.LastIndex("\n"+msg, "\n"+p); i >= 0 {
+			msg = msg[i+len(p):]
+		}
+	}
+	return strings.TrimSpace(msg)
 }
 
 // shQuote single-quotes s for /bin/sh.
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // AdminScript builds the AppleScript that installs src as dst (root:wheel 0644)
-// under an administrator prompt.
+// under an administrator prompt. -S: written beside dst and put in its place
+// whole; without it a power cut in between left half a settings file.
 func AdminScript(src, dst string) string {
-	sh := "/usr/bin/install -m 644 -o root -g wheel " + shQuote(src) + " " + shQuote(dst)
-	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(sh)
-	return `do shell script "` + esc + `" with administrator privileges with prompt "` + i18n.T("AutoDPI ayarlarını kaydetmek için yönetici izni gerekiyor.", "AutoDPI needs administrator permission to save its settings.") + `"`
+	return adminScript("/usr/bin/install -S -m 644 -o root -g wheel "+shQuote(src)+" "+shQuote(dst),
+		i18n.T("AutoDPI ayarlarını kaydetmek için yönetici izni gerekiyor.", "AutoDPI needs administrator permission to save its settings."))
+}
+
+// adminScript is the AppleScript that runs sh as root under an administrator
+// prompt with this text.
+func adminScript(sh, prompt string) string {
+	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace
+	return `do shell script "` + esc(sh) + `" with administrator privileges with prompt "` + esc(prompt) + `"`
 }

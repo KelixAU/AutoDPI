@@ -18,6 +18,14 @@ func IsRoot() bool { return os.Geteuid() == 0 }
 // the installer and created 0755 by the daemon, which runs as root.
 func SecureDir(string) error { return nil }
 
+// SystemExe is Windows' (a program in its system folder); here name as it is.
+func SystemExe(name string) string { return name }
+
+// OpenOutFile is `autodpi logged FILE`'s open; only Windows' windows use it.
+func OpenOutFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+}
+
 // SecureExe is for Windows: the mode bits do this here.
 func SecureExe(string) error { return nil }
 

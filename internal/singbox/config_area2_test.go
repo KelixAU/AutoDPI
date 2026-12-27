@@ -94,7 +94,7 @@ func singBoxCheck(t *testing.T, cfg []byte) error {
 
 func area2Engines(t *testing.T, dir string, kinds ...string) []singbox.Engine {
 	t.Helper()
-	all := map[string]singbox.Kind{"ciadpi": singbox.Socks, "tlsrec": singbox.TLSRecord, "tlsfrag": singbox.TLSSegment, "tlsspoof": singbox.TLSSpoof, "warp": singbox.WireGuard}
+	all := map[string]singbox.Kind{"ciadpi": singbox.Socks, "tlsrec": singbox.TLSRecord, "tlsfrag": singbox.TLSSegment, "tlsspoof": singbox.TLSSpoof, "warp": singbox.Socks}
 	var out []singbox.Engine
 	for _, k := range kinds {
 		e := singbox.Engine{Name: k, Kind: all[k], Port: freePort(t)}
@@ -104,11 +104,6 @@ func area2Engines(t *testing.T, dir string, kinds ...string) []singbox.Engine {
 		}
 	}
 	return out
-}
-
-var area2Profile = &singbox.WireGuardProfile{
-	PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", Addresses: []string{"172.16.0.2/32"},
-	MTU: 1280, PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", Endpoint: "engage.cloudflareclient.com", Port: 2408,
 }
 
 // checkRefs verifies reference integrity of a generated config: every tag a
@@ -227,15 +222,15 @@ func TestArea2_ConfigMatrixValidatesAndIsConsistent(t *testing.T) {
 		{"tlsrec", "ciadpi", "tlsfrag", "tlsspoof", "warp"},
 	}
 	type mode struct {
-		name                      string
-		tun, v6, v4only, quic, sr bool
+		name              string
+		tun, v6, quic, sr bool
 	}
 	modes := []mode{
-		{"tun default", true, false, true, true, false},
-		{"tun v6", true, true, true, true, false},
-		{"tun v6 dual-stack dns", true, true, false, false, false},
-		{"tun strict", true, false, true, true, true},
-		{"test port", false, false, true, true, false},
+		{"tun default", true, false, true, false},
+		{"tun v6", true, true, true, false},
+		{"tun v6 no quic block", true, true, false, false},
+		{"tun strict", true, false, true, true},
+		{"test port", false, false, true, false},
 	}
 	var fails []string
 	n := 0
@@ -259,11 +254,8 @@ func TestArea2_ConfigMatrixValidatesAndIsConsistent(t *testing.T) {
 				dir := t.TempDir()
 				o := singbox.Options{
 					Engines: area2Engines(t, dir, kinds...), ObserverPort: freePort(t), RuleDir: dir,
-					Tun: m.tun, TestPort: freePort(t), BlockQUIC: m.quic, IPv4Only: m.v4only, IPv6: m.v6, StrictRoute: m.sr,
+					Tun: m.tun, TestPort: freePort(t), BlockQUIC: m.quic, IPv6: m.v6, StrictRoute: m.sr,
 					DoH: dc.list, ObservePorts: []int{443}, DirectProcs: []string{"Discord"},
-				}
-				if slices.Contains(kinds, "warp") {
-					o.WireGuard = area2Profile
 				}
 				cfg, err := singbox.Build(o)
 				id := fmt.Sprintf("doh=%s engines=%v mode=%s", dc.name, kinds, m.name)
@@ -299,6 +291,7 @@ func TestArea2_TunRuleOrderProtectsDNS(t *testing.T) {
 	dir := t.TempDir()
 	cfg, err := singbox.Build(singbox.Options{
 		Engines: area2Engines(t, dir, "tlsrec", "ciadpi", "tlsspoof"), ObserverPort: freePort(t), RuleDir: dir, Tun: true, BlockQUIC: true,
+		DirectProcs: []string{"example"}, // macOS has none of its own
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -325,9 +318,13 @@ func TestArea2_TunRuleOrderProtectsDNS(t *testing.T) {
 			lastRetry = i
 		}
 	}
-	obs := idx(func(r map[string]any) bool { return r["outbound"] == "observer" })
-	if !(lastRetry < sniff && sniff < hijack && hijack < firstProc && hijack < firstPrivate && obs == len(c.Route.Rules)-1) {
-		t.Fatalf("rule order: lastRetry=%d sniff=%d hijack=%d proc=%d private=%d observer=%d of %d", lastRetry, sniff, hijack, firstProc, firstPrivate, obs, len(c.Route.Rules))
+	// The observer gets a listed site's TLS first of all it gets, and the rest
+	// of the port last; both after the rules that keep traffic untouched.
+	firstObs := idx(func(r map[string]any) bool { return r["outbound"] == "observer" })
+	obs := idx(func(r map[string]any) bool { return r["outbound"] == "observer" && r["rule_set"] == nil })
+	if !(lastRetry < sniff && sniff < hijack && hijack < firstProc && hijack < firstPrivate &&
+		firstProc < firstObs && firstPrivate < firstObs && firstObs < obs && obs == len(c.Route.Rules)-1) {
+		t.Fatalf("rule order: lastRetry=%d sniff=%d hijack=%d proc=%d private=%d first observer=%d observer=%d of %d", lastRetry, sniff, hijack, firstProc, firstPrivate, firstObs, obs, len(c.Route.Rules))
 	}
 	// A retry inbound must never be able to reach the observer (loop): its rules
 	// all terminate in reject / engine outbound / direct before the catch-all.

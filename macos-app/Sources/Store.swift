@@ -51,6 +51,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var status: DaemonStatus?
     @Published private(set) var log: [JournalEntry] = []      // newest first
     @Published private(set) var networks: [NetworkList] = []
+    /// The list answer held in `networks` (ListResult.rev).
+    private var listRev = ""
     @Published private(set) var connectionError: DaemonError?
     @Published private(set) var actionError: String?
     @Published private(set) var info: String?
@@ -87,7 +89,12 @@ final class AppStore: ObservableObject {
     private let client: DaemonClient
     private var pollTask: Task<Void, Never>?
     private var errorClear: Task<Void, Never>?
-    private(set) var popoverVisible = false
+    /// The panels on screen now: the shield's and the main window's copy each
+    /// say so for themselves. One Bool for both let the one closed last stop
+    /// the live poll of the one still open. Held weakly, so a panel that goes
+    /// away without saying so drops out by itself.
+    private let visiblePanels = NSHashTable<AnyObject>.weakObjects()
+    var popoverVisible: Bool { visiblePanels.anyObject != nil }
     /// A preview store: the panel's own refresh on appearing read the real
     /// service of the Mac the screenshots were made on.
     private var frozen = false
@@ -107,12 +114,16 @@ final class AppStore: ObservableObject {
         stateTextWatch = UserDefaults.standard.observe(\.stateText, options: [.new]) { _, _ in
             Task { @MainActor in AppStore.shared.syncColorIcon() }
         }
+        hideSitesWatch = UserDefaults.standard.observe(\.hideSites, options: [.new]) { _, _ in
+            Task { @MainActor in AppStore.shared.syncColorIcon() }
+        }
     }
 
     /// Fixed data for previews and screenshots; never polls.
     init(preview status: DaemonStatus?, log: [JournalEntry], networks: [NetworkList], error: DaemonError? = nil) {
         self.client = .shared
         self.frozen = true
+        self.hideSites = false
         self.status = status
         self.log = log
         self.networks = networks
@@ -147,7 +158,10 @@ final class AppStore: ObservableObject {
         // setting back a moment after it stops answering. After a shutdown
         // the app was started anew.
         guard !sawService, case .notRunning? = connectionError, !serviceInstalled, canBrake, trialStarting == nil, !busy else { return false }
-        return FileManager.default.fileExists(atPath: Self.dnsSaved)
+        guard FileManager.default.fileExists(atPath: Self.dnsSaved) else { return false }
+        // Changed by hand since: there is nothing to put back.
+        let conf = (try? String(contentsOfFile: "/var/run/resolv.conf", encoding: .utf8)) ?? ""
+        return conf.split(whereSeparator: \.isNewline).contains { $0.split(separator: " ") == ["nameserver", "1.1.1.1"] }
     }
 
     /// The state in a word, as the header shows it. A service that is not
@@ -192,9 +206,11 @@ final class AppStore: ObservableObject {
 
     /// Called when the popover window appears or disappears. Opening refreshes at once
     /// and switches to live polling; closing drops back to the slow icon-only poll.
-    func setPopoverVisible(_ visible: Bool) {
-        guard visible != popoverVisible else { return }
-        popoverVisible = visible
+    func setPopoverVisible(_ visible: Bool, panel: AnyObject) {
+        let was = popoverVisible
+        if visible { visiblePanels.add(panel) } else { visiblePanels.remove(panel) }
+        guard popoverVisible != was else { return }
+        if visible { checkStar() } else if !shownSites.isEmpty { shownSites = [] }
         if visible { checkProxy() } // looked at when the panel opens, not all the time
         if Self.trace { FileHandle.standardError.write(Data("popover visible=\(visible)\n".utf8)) }
         if pollTask != nil { stop(); start() }
@@ -207,13 +223,14 @@ final class AppStore: ObservableObject {
         syncColorIcon() // in case the change notice from the settings page was missed
         if Self.trace { FileHandle.standardError.write(Data("poll full=\(full)\n".utf8)) }
         let c = client
-        let result = await Task.detached(priority: .utility) { () -> Result<(DaemonStatus, [JournalEntry]?, [NetworkList]?), DaemonError> in
+        let rev = listRev
+        let result = await Task.detached(priority: .utility) { () -> Result<(DaemonStatus, [JournalEntry]?, ListResult?), DaemonError> in
             do {
                 let st = try c.call(["cmd": "status"], as: DaemonStatus.self)
                 guard full else { return .success((st, nil, nil)) }
                 // A failed log/list call must not blank out a good status.
-                let lg = (try? c.call(["cmd": "log", "n": 40], as: [JournalEntry].self)) ?? []
-                let ls = (try? c.call(["cmd": "list"], as: ListResult.self))?.networks ?? []
+                let lg = try? c.call(["cmd": "log", "n": 40], as: [JournalEntry].self)
+                let ls = try? c.call(["cmd": "list", "rev": rev], as: ListResult.self)
                 return .success((st, lg, ls))
             } catch let e as DaemonError {
                 return .failure(e)
@@ -228,15 +245,26 @@ final class AppStore: ObservableObject {
             UpdateFollower.follow(st)
             SettingsLauncher.shared.closeIfOutdated()
             noteTrial(st)
+            noteStar(st)
+            noteWarp(st)
             if braked { braked = false } // running again: the brake is history
             leaveIfFixed(st)
-            if let lg, let ls {
+            if full {
                 if status != st { status = st }
-                let ordered = Array(lg.reversed())
-                if log != ordered { log = ordered }
-                if networks != ls { networks = ls }
             } else if AppState(daemonState: st.state) != state || st.detail != status?.detail || st.update != status?.update {
                 status = st
+            }
+            if let lg {
+                let ordered = Array(lg.reversed())
+                if log != ordered { log = ordered }
+            }
+            if let ls {
+                // same: the list held is the list. The name (rev) is only
+                // written with its list: two refreshes can pass each other.
+                if !ls.same {
+                    listRev = ls.rev
+                    if networks != ls.networks { networks = ls.networks }
+                }
             }
             if connectionError != nil { connectionError = nil }
         case .failure(let e):
@@ -247,6 +275,7 @@ final class AppStore: ObservableObject {
                 if status != nil { status = nil }
                 if !log.isEmpty { log = [] }
                 if !networks.isEmpty { networks = [] }
+                listRev = ""
             }
         }
     }
@@ -313,11 +342,19 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// No service to shut down: the power menu's first item only closes the
+    /// app. A busy service is there to be stopped: the request says so if it
+    /// still does not take it, and the app stays.
+    var quitOnly: Bool {
+        if case .busy? = connectionError { return false }
+        return status == nil || connectionError?.isUnreachable == true
+    }
+
     /// Stops the daemon for real (it exits cleanly and launchd leaves it
     /// down), then quits the app. If the daemon cannot be told, the app stays.
     func shutdownServiceAndQuit() {
         guard !busy else { return }
-        if status == nil || connectionError?.isUnreachable == true {
+        if quitOnly {
             NSApp.terminate(nil) // nothing to stop
             return
         }
@@ -403,7 +440,7 @@ final class AppStore: ObservableObject {
         if p.terminationStatus == 0 { return nil }
         let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if msg.contains("-128") { return cancelled ?? loc("Yönetici izni iptal edildi; servis başlatılmadı.", "Administrator permission was cancelled; the service was not started.") }
+        if msg.hasSuffix("(-128)") { return cancelled ?? loc("Yönetici izni iptal edildi; servis başlatılmadı.", "Administrator permission was cancelled; the service was not started.") }
         return (failed ?? loc("Servis başlatılamadı: ", "The service did not start: ")) + Self.plainError(msg)
     }
 
@@ -414,6 +451,13 @@ final class AppStore: ObservableObject {
         var m = msg
         if let r = m.range(of: "execution error: ") { m = String(m[r.upperBound...]) }
         if let r = m.range(of: #" \(-?\d+\)$"#, options: .regularExpression) { m.removeSubrange(r) }
+        // The program's progress lines come first (carriedCommand sends its
+        // output where the error goes; osascript joins lines with \r): from
+        // its last "error: " line on is the error, however many lines it has.
+        let lines = m.components(separatedBy: CharacterSet.newlines)
+        if let i = lines.lastIndex(where: { $0.hasPrefix("error: ") || $0.hasPrefix("hata: ") }), i > 0 {
+            m = lines[i...].joined(separator: "\n")
+        }
         for p in ["hata: ", "error: "] where m.hasPrefix(p) { m = String(m.dropFirst(p.count)) }
         return m.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -447,6 +491,12 @@ final class AppStore: ObservableObject {
     }
 
     var canInstall: Bool { Self.bundledProgram != nil }
+
+    /// The service is registered but its program is gone (deleted by hand, or
+    /// by a cleaner): it cannot start, and installing again repairs it.
+    var programMissing: Bool {
+        !frozen && serviceInstalled && canInstall && !FileManager.default.fileExists(atPath: Self.installedProgram)
+    }
 
     /// Where a trial keeps its copy of the program while it runs (the
     /// settings page runs from it then), and its log.
@@ -491,7 +541,7 @@ final class AppStore: ObservableObject {
                 // it how long it has left.
                 self.showInfo(loc("Deneme başladı: beş dakika sonra kendiliğinden kapanır. Bu hesap yönetici olmadığı için durumu burada görünmez.", "The trial is running: it stops by itself in five minutes. Its state does not show here, because this account is not an administrator."), seconds: 60)
             } else if self.status == nil {
-                self.showActionError(loc("Deneme başlamadı. Ayrıntı \(Self.trialLog) dosyasında.", "The trial did not start. The details are in \(Self.trialLog)."), seconds: 30)
+                self.showActionError(loc("Deneme başlamadı. Nedeni destek raporunda (güç menüsü).", "The trial did not start. The reason is in the support report (power menu)."), seconds: 30)
             } else {
                 self.showInfo(loc("Deneme başladı: beş dakika sonra kendiliğinden kapanır.", "The trial is running: it stops by itself in five minutes."), seconds: 8)
             }
@@ -513,7 +563,10 @@ final class AppStore: ObservableObject {
         Task { [weak self] in
             let err: DaemonError? = await Task.detached {
                 do { try c.send(["cmd": "maint", "action": "shutdown"]); return nil }
-                catch let e as DaemonError { return e.isUnreachable ? nil : e } // gone already
+                catch let e as DaemonError {
+                    if case .busy = e { return e } // there, and not stopped
+                    return e.isUnreachable ? nil : e // gone already
+                }
                 catch { return .io("\(error)") }
             }.value
             guard let self else { return }
@@ -599,11 +652,76 @@ final class AppStore: ObservableObject {
 
     /// For the rendered screenshots (DevTools --render): states that only
     /// a real trial or a real proxy setting would bring about.
-    func preview(proxy: LocalProxy? = nil, trialEnd: Date? = nil, trialOver: Bool = false, dnsLeft: Bool = false) {
+    func preview(proxy: LocalProxy? = nil, trialEnd: Date? = nil, trialOver: Bool = false, dnsLeft: Bool = false, star: Bool = false, hide: Bool = false) {
+        hideSites = hide
+        starDue = star
         previewDNSLeft = dnsLeft
         localProxy = proxy
         self.trialEnd = trialEnd
         self.trialOver = trialOver
+    }
+
+    // MARK: the star
+
+    /// Asked after some hours of use, then again after a while, longer after a
+    /// press on one of the card's star buttons (as in the Windows window:
+    /// cmd/autodpi-tray/star.go). UserDefaults keys: when to ask next, and how
+    /// many times "Later" was the answer.
+    private static let starNextKey = "starNext"
+    private static let starLatersKey = "starLaters"
+    private static let starFirst: TimeInterval = 6 * 3600
+    private static let starLong: TimeInterval = 30 * 24 * 3600
+    private static func starWait(_ laters: Int) -> TimeInterval {
+        TimeInterval(laters == 0 ? 1 : laters == 1 ? 3 : 7) * 24 * 3600
+    }
+    @Published private var starDue = false
+
+    /// Only while AutoDPI works and has opened something, and never beside
+    /// a card that has something to say.
+    var showsStar: Bool {
+        guard starDue, state == .active, let s = status else { return false }
+        return s.observer.fallback + s.observer.listed > 0 && s.update?.notice == nil
+            && localProxy == nil && trialEnd == nil && !serviceIsOlder
+    }
+
+    private var warpManaged = false
+
+    private func noteWarp(_ st: DaemonStatus) {
+        let managed = st.warp?.managed ?? false
+        if managed && !warpManaged { WarpApp.noLogin() }
+        warpManaged = managed
+    }
+
+    private func noteStar(_ st: DaemonStatus) {
+        if AppState(daemonState: st.state) == .active, UserDefaults.standard.object(forKey: Self.starNextKey) == nil {
+            askForStar(in: Self.starFirst)
+        }
+    }
+
+    /// Looked at when the panel opens: the card does not come up under the
+    /// pointer of someone already using it.
+    private func checkStar() {
+        guard !frozen, let next = UserDefaults.standard.object(forKey: Self.starNextKey) as? Date else { return }
+        let due = Date() >= next
+        if due != starDue { starDue = due }
+    }
+
+    private func askForStar(in wait: TimeInterval) {
+        UserDefaults.standard.set(Date().addingTimeInterval(wait), forKey: Self.starNextKey)
+        if starDue { starDue = false }
+    }
+
+    func star() {
+        if let u = URL(string: Donate.repo) { NSWorkspace.shared.open(u) }
+        starSaid()
+    }
+
+    func starSaid() { askForStar(in: Self.starLong) }
+
+    func starLater() {
+        let d = UserDefaults.standard, laters = d.integer(forKey: Self.starLatersKey)
+        d.set(laters + 1, forKey: Self.starLatersKey)
+        askForStar(in: Self.starWait(laters))
     }
 
     // MARK: the icon
@@ -650,12 +768,35 @@ final class AppStore: ObservableObject {
     @Published private(set) var stateText = UserDefaults.standard.bool(forKey: AppStore.stateTextKey)
     private var stateTextWatch: NSKeyValueObservation?
 
-    /// Picks up both looks after the settings page changed them.
+    /// UserDefaults key: the names of sites are dots in the events and the
+    /// list, for a screen others can see. The eye beside the tabs switches
+    /// it, and the settings page. A click on a row shows its own name; those
+    /// are forgotten when the panel closes.
+    nonisolated static let hideSitesKey = "hideSites"
+    @Published private(set) var hideSites = UserDefaults.standard.bool(forKey: AppStore.hideSitesKey)
+    @Published private(set) var shownSites: Set<String> = []
+    private var hideSitesWatch: NSKeyValueObservation?
+
+    func toggleHideSites() {
+        UserDefaults.standard.set(!hideSites, forKey: Self.hideSitesKey)
+        syncColorIcon()
+    }
+
+    func veiled(_ key: String) -> Bool { hideSites && !shownSites.contains(key) }
+
+    func peek(_ key: String) {
+        guard hideSites else { return }
+        if shownSites.remove(key) == nil { shownSites.insert(key) }
+    }
+
+    /// Picks up the looks after the settings page changed them.
     func syncColorIcon() {
         let on = UserDefaults.standard.bool(forKey: Self.colorIconKey)
         if on != colorIcon { colorIcon = on }
         let text = UserDefaults.standard.bool(forKey: Self.stateTextKey)
         if text != stateText { stateText = text }
+        let hide = UserDefaults.standard.bool(forKey: Self.hideSitesKey)
+        if hide != hideSites { hideSites = hide; shownSites = [] }
     }
 
     /// UserDefaults key: the icon was hidden; the login entry then leaves it
@@ -694,36 +835,39 @@ final class AppStore: ObservableObject {
         return AppVersion.isNewer(AppVersion.mine, than: v)
     }
 
-    /// Writes the support report to the desktop with the installed program
-    /// (as this user: administrators may read the service's log) and shows
-    /// it in Finder. Nothing is sent anywhere.
+    /// The program that can write the support report: the installed one, or
+    /// before the install (a trial that did not start) the carried one.
+    nonisolated static var reportProgram: String? {
+        FileManager.default.isExecutableFile(atPath: installedProgram) ? installedProgram : bundledProgram
+    }
+
+    /// Writes the support report to the desktop (as this user: administrators
+    /// may read the service's log) and shows it in Finder. Nothing is sent
+    /// anywhere.
     func writeReport() {
-        guard !busy, FileManager.default.isExecutableFile(atPath: Self.installedProgram) else { return }
+        guard !busy, let program = Self.reportProgram else { return }
         busy = true
         showInfo(loc("Rapor hazırlanıyor… (bir dakika sürebilir)", "Collecting the report… (this can take a minute)"), seconds: 120)
         let name = L10n.turkish ? "autodpi-rapor.zip" : "autodpi-report.zip"
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser
         let out = desktop.appendingPathComponent(name)
         Task { [weak self] in
-            let ok: Bool = await Task.detached {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: AppStore.installedProgram)
-                p.arguments = ["report", "-o", out.path]
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                do { try p.run() } catch { return false }
-                p.waitUntilExit()
-                return p.terminationStatus == 0
+            let err: String? = await Task.detached {
+                let args = ["report", "-o", out.path]
+                let sh = program == AppStore.installedProgram
+                    ? "AUTODPI_LANG=\(L10n.turkish ? "tr" : "en") \(AppStore.shellWord(program)) \(args.map(AppStore.shellWord).joined(separator: " ")) 1>&2"
+                    : AppStore.carriedCommand(program, args)
+                return AppStore.runScript(AppStore.appleScript(sh, admin: false), failed: loc("Rapor yazılamadı: ", "The report could not be written: "))
             }.value
             guard let self else { return }
             self.busy = false
-            if ok {
+            if let err {
+                self.info = nil
+                self.showActionError(err, seconds: 20)
+            } else {
                 self.showInfo(loc("Rapor masaüstünüze yazıldı: \(name). Açtığınız sitelerin adlarını içerir; paylaşmadan önce içine bakın, herkese açık bir yere koymayın.",
                                   "The report was written to your desktop: \(name). It names the sites you opened; look inside before sharing, and do not put it anywhere public."), seconds: 60)
                 NSWorkspace.shared.activateFileViewerSelecting([out])
-            } else {
-                self.info = nil
-                self.showActionError(loc("Rapor yazılamadı.", "The report could not be written."), seconds: 20)
             }
         }
     }
@@ -828,7 +972,7 @@ final class AppStore: ObservableObject {
         busy = true
         // Read by the shell, not run as a program of its own: the copy in
         // the app may still carry the mark of a download.
-        let cmd = "/bin/bash \(Self.shellWord(script)) 1>&2"
+        let cmd = "AUTODPI_LANG=\(L10n.turkish ? "tr" : "en") /bin/bash \(Self.shellWord(script)) 1>&2"
         Task { [weak self] in
             let err: String? = await Task.detached {
                 AppStore.runAdmin(cmd,
@@ -857,8 +1001,8 @@ final class AppStore: ObservableObject {
         let a = NSAlert()
         a.alertStyle = .warning
         a.messageText = loc("AutoDPI kaldırılsın mı?", "Remove AutoDPI?")
-        a.informativeText = loc("Servis durdurulur ve kaldırılır; ağ ayarlarınız eski hâline döner.\n\nÖğrenilen listeler, günlükler ve bu uygulama sonraki bir kurulum için saklanabilir ya da silinebilir.",
-                                "The service is stopped and removed; your network settings go back to what they were.\n\nThe learned lists, the logs and this app can be kept for a later install, or deleted.")
+        a.informativeText = loc("Servis durdurulur ve kaldırılır; ağ ayarlarınız eski hâline döner.\n\nÖğrenilen listeler, günlükler, ayarlar ve bu uygulama sonraki bir kurulum için saklanabilir ya da silinebilir.",
+                                "The service is stopped and removed; your network settings go back to what they were.\n\nThe learned lists, the logs, the settings and this app can be kept for a later install, or deleted.")
         a.addButton(withTitle: loc("Kaldır, listeler kalsın", "Remove, Keep the Lists"))
         a.addButton(withTitle: loc("Kaldır ve her şeyi sil", "Remove and Delete Everything"))
         a.addButton(withTitle: loc("Vazgeç", "Cancel"))
@@ -954,4 +1098,5 @@ extension UserDefaults {
     /// For key-value observing of AppStore.colorIconKey.
     @objc dynamic var colorIcon: Bool { bool(forKey: AppStore.colorIconKey) }
     @objc dynamic var stateText: Bool { bool(forKey: AppStore.stateTextKey) }
+    @objc dynamic var hideSites: Bool { bool(forKey: AppStore.hideSitesKey) }
 }

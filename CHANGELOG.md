@@ -1,5 +1,108 @@
 # Changelog
 
+## 1.0.0 — 2026-12-27
+
+The first stable version. Most of the work went into one thing: you should not notice that AutoDPI is
+running.
+
+**Lighter on your connection and your computer**
+
+- macOS: new connections and DNS questions pass through AutoDPI faster. It used to look up which program
+  was behind each of them.
+- With nothing to do, AutoDPI uses less memory and processor time and sends far less over the line.
+- `ciadpi`, one of the helper programs, now starts only when a site needs it.
+- When your connection drops for a moment and comes back the same, open connections are kept. They used to
+  be cut, and AutoDPI started its capture again.
+- Calls and games keep their connection through quiet moments. The port they were using could change after
+  ten seconds of silence.
+- On a phone's hotspot, connections that stay quiet for minutes (a chat, SSH) are no longer dropped, and
+  the first page after such a quiet spell no longer waits about ten seconds.
+
+**When a site does not open**
+
+- When the engine a site is listed for does not open it, AutoDPI now tries the others in the same
+  connection. The site used to stay closed until its next check, which could take hours.
+- A site no longer keeps moving back to an engine that opens it one moment and fails the next.
+- When you move to another network or another router, the list is checked again there.
+- Two networks whose routers have the same address, as most home and café routers do, could mix their
+  lists. They are kept apart now.
+- On some networks the `tlsspoof` engine cannot work. AutoDPI notices that and uses the next one.
+- On Wi-Fi with a login page (a café, a hotel) the page could fail to open. On most networks AutoDPI now
+  notices it, steps aside until you have logged in and comes back by itself.
+
+**Cloudflare WARP as a last engine**
+
+- If Cloudflare WARP is installed and set up on your computer, AutoDPI adds it as its last engine by
+  itself, usually within about twenty minutes. It is tried after all the others, for connections they do
+  not open. Your other traffic does not go through it.
+- AutoDPI starts WARP when a connection needs it and stops it about two minutes after it was last used.
+  WARP no longer starts with your computer. If you open the WARP app yourself, it still works.
+- For this AutoDPI puts WARP in its local proxy mode. While WARP is connected as a VPN, AutoDPI leaves it
+  alone.
+- The settings page has a switch for it. Turning it off, or removing AutoDPI, puts WARP back in the mode it
+  was in, disconnected, and its service starts with the computer again.
+- WARP is optional. AutoDPI does not install it and does not accept its terms for you.
+
+**The AutoDPI window and the settings page**
+
+- **Hide site names**: the eye button in the window, or the switch on the settings page (Options), puts
+  dots in place of the site names in the events and the list. Click a row to see its name.
+- Windows 11 (22H2 and later): the AutoDPI window looks like frosted glass. To have it plain, switch off
+  **See-through window** on the settings page (Options).
+- Every engine has its own switch on the settings page. The **Add engine** button is gone.
+- Maintenance, on the settings page, can now also shut the service down, start it, pull the emergency brake
+  and remove AutoDPI.
+- The Bitcoin and USDT (TRON) addresses are now under the cup, with QR codes.
+- There is a **Star** button under the cup, and after a few hours of use the window asks for a star on
+  GitHub. **Later** puts it off for a day, then for three days, then for a week at a time.
+- The counters left out the sites on your list. They count them now.
+- Two settings pages open at the same time no longer undo each other's changes.
+- A version you skipped can be installed again with **Check for updates**, and AutoDPI tells you when an
+  update did not install or was taken back.
+- If GitHub is blocked on your network, AutoDPI can still find and download its own updates.
+
+**Security**
+
+- macOS: other users of the same Mac could read the settings page's key and use the page. They no longer
+  can.
+- Windows: a harmful program already running on your account could have used the moment you installed
+  AutoDPI or pulled the emergency brake to run its own files as administrator. AutoDPI no longer takes the
+  place of its files, or of Windows' own, from settings such a program can change.
+
+**Fixes**
+
+- On a slow connection, some sites that are not blocked could end with an SSL error.
+- On a poor line, connections that took longer than five seconds to open were given up.
+- Your router's setup page opens by its name again (`tplinkwifi.net`, `routerlogin.net`, `router.asus.com`
+  and others).
+- When another VPN used the same internal address as AutoDPI, as some of those built on sing-box do,
+  AutoDPI took it for its own and did not step aside.
+- macOS: a download over plain http that was cut in the middle could look complete.
+- macOS: while a file is being uploaded, the progress no longer runs as far ahead of what has really been
+  sent.
+- macOS: the emergency brake now waits for the service to stop, and keeps a DNS setting you changed in the
+  meantime.
+- macOS: when the DNS setting changed to a server on your own network while AutoDPI was running, blocked
+  sites could stop opening. AutoDPI takes it over again, and your new setting comes back afterwards.
+- macOS: the support report can now be made before AutoDPI is installed, when the trial does not start.
+- Windows: after sleep, AutoDPI now checks the connection again at once.
+- Windows: IPv6 was refused while AutoDPI did not carry it. That also closed the computer's own address
+  (`::1`, often behind `localhost`), and could keep IPv6 off on networks where it comes a moment late.
+- Windows: the emergency brake did not hold when the service had just crashed.
+- Windows: when a firewall or an antivirus keeps AutoDPI from carrying the traffic, it now tries again less
+  and less often instead of cutting your connection every quarter of an hour, and the window says what the
+  likely cause is.
+- Windows: when an antivirus takes one of the helper programs, the service stays up and says so. It used to
+  start over every ten seconds.
+- Windows: `ciadpi` now goes out through your network card directly, so all of its methods reach the line.
+- Windows: the five-minute trial wrote down the name of every site you opened. It no longer does, and its
+  log is deleted when the trial ends well.
+- Windows: the icon could stay away when Windows was too busy at sign-in to show it.
+- sing-box, the program that captures the traffic, is updated from 1.14.4 to 1.14.9, with three changes of
+  our own. Each is kept as a separate file in the source.
+- The settings `first_byte_ms`, `max_conn`, `ciadpi_args`, `ipv4_only` and `warp_profile`, which could only
+  be set by editing the settings file, are gone.
+
 ## 0.2.4 RC — 2026-12-11
 
 **When a site does not open**

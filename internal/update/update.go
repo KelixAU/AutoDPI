@@ -120,8 +120,8 @@ type ghRelease struct {
 
 // Check returns the newest release above current that has an archive for this
 // platform, SHA256SUMS and its signature; nil when there is none. Pre-releases
-// count: every release so far is one. etag is the previous answer's ETag;
-// the new one is returned.
+// count: every release before 1.0.0 was one. etag is the previous answer's
+// ETag; the new one is returned.
 func Check(ctx context.Context, c *http.Client, current, etag string) (*Release, string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", API, nil)
 	if err != nil {
@@ -353,13 +353,22 @@ func Fetch(ctx context.Context, c *http.Client, rel *Release, dir string) (Stage
 }
 
 func get(ctx context.Context, c *http.Client, url string, limit int64) ([]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	resp, err := open(ctx, c, url)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// Everything up to here has the client's limits; the body has only this.
+	var stalled atomic.Bool
+	stall := time.AfterFunc(stallMax, func() { stalled.Store(true); cancel() })
+	defer stall.Stop()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		if stalled.Load() {
+			err = fmt.Errorf("%s: the download stood still for %s", path.Base(url), stallMax)
+		}
 		return nil, err
 	}
 	if int64(len(b)) > limit {

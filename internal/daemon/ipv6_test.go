@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,6 +13,7 @@ type v6Rig struct {
 	d      *Daemon
 	probes int
 	reach  func(n int) bool // the n-th probe's answer (from 1)
+	stall  bool             // the resolvers do not answer over IPv4 either
 }
 
 func newV6Rig(t *testing.T) *v6Rig {
@@ -21,7 +23,13 @@ func newV6Rig(t *testing.T) *v6Rig {
 	t.Cleanup(func() { v6Prefixes, v6Reach, v6Confirm = oldP, oldR, oldC })
 	v6Confirm = 0
 	v6Prefixes = func(string) []string { return []string{"2a02:ff0:1::"} }
-	v6Reach = func(context.Context, []string) bool { r.probes++; return r.reach(r.probes) }
+	v6Reach = func(_ context.Context, targets []string, _ time.Duration) bool {
+		if !strings.HasPrefix(targets[0], "[") {
+			return !r.stall
+		}
+		r.probes++
+		return r.reach(r.probes)
+	}
 	return r
 }
 
@@ -93,6 +101,17 @@ func TestIPv6AnswerNeedsTwoLooksToChange(t *testing.T) {
 	if r.look() {
 		t.Fatal("still counted as working after two failed looks in a row")
 	}
+
+	// A line that answers nothing at all says nothing about IPv6.
+	r = newV6Rig(t)
+	r.reach = func(int) bool { return !r.stall }
+	r.d.ipv6Works("en0")
+	r.stall = true
+	for range 3 {
+		if !r.look() {
+			t.Fatal("a stall of the whole line counted as the end of IPv6")
+		}
+	}
 }
 
 // A line that carries IPv6 one time in three: it used to be captured most of
@@ -124,6 +143,27 @@ func TestIPv6NewPrefixIsLookedAtAfresh(t *testing.T) {
 	v6Prefixes = func(string) []string { return []string{"2a02:ff0:2::"} }
 	if !r.d.ipv6Works("en0") {
 		t.Fatal("a new prefix was answered from the old network's result")
+	}
+}
+
+// The address goes with the link and comes back seconds after it, on a line that
+// is slow because everything connects again: the same network, and no reason to
+// ask it as strictly as one never seen.
+func TestIPv6OutlivesADropOfTheLink(t *testing.T) {
+	r := newV6Rig(t)
+	r.reach = func(int) bool { return true }
+	r.d.ipv6Works("en0")
+	have := v6Prefixes
+	v6Prefixes = func(string) []string { return nil }
+	if r.look() {
+		t.Fatal("captured without an address")
+	}
+	v6Prefixes, r.reach = have, func(int) bool { return false } // slower than one look waits
+	if !r.look() {
+		t.Fatal("one slow look ended IPv6 that worked before the drop")
+	}
+	if r.look() {
+		t.Fatal("two looks did not")
 	}
 }
 

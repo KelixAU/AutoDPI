@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/Shuushi0/AutoDPI/internal/sysdns"
 	"github.com/Shuushi0/AutoDPI/internal/sysx"
 	"github.com/Shuushi0/AutoDPI/internal/update"
+	"github.com/Shuushi0/AutoDPI/internal/warp"
 )
 
 // Kind names the service manager entry in doctor's output.
@@ -77,12 +79,11 @@ func Install(p paths.Set, self string) error {
 	s, err := m.OpenService(paths.ServiceName)
 	if err == nil {
 		defer s.Close()
-		// A service that keeps crashing is what people reinstall over. In the
-		// ten seconds before the service manager starts it again it reads as
-		// stopped, and the restart would then land in the middle of the swap:
-		// no restarts until the new files are in place. And whatever goes
-		// wrong before they are set again, the service is not left without
-		// them: it would then stay down after its first restart.
+		// A service that keeps crashing is what people reinstall over: no
+		// restarts until the new files are in place (one that is queued
+		// already still comes, see below). And whatever goes wrong before they
+		// are set again, the service is not left without them: it would then
+		// stay down after its first restart.
 		_ = s.ResetRecoveryActions()
 		defer func() {
 			if !recovered {
@@ -97,8 +98,18 @@ func Install(p paths.Set, self string) error {
 			_ = setRecovery(s)
 			return err
 		}
+		sysx.KillByPath(p.Installed) // a settings page (`autodpi ui`) runs the same file
 	}
-	if err := copyExec(self, p.Installed); err != nil {
+	err = copyExec(self, p.Installed)
+	if err != nil && s != nil {
+		// The restart that was queued when the service crashed brings the old
+		// version back within ten seconds, whatever its settings say by then:
+		// in the middle of the copy, it holds the file. Once more.
+		if st, qerr := s.Query(); qerr == nil && st.State != svc.Stopped && stopOrKill(s) == nil {
+			err = copyExec(self, p.Installed)
+		}
+	}
+	if err != nil {
 		if s != nil {
 			// The old version again, not a service left stopped until the
 			// next boot.
@@ -284,12 +295,17 @@ func Uninstall(p paths.Set, purge bool) error {
 		_ = stopOrKill(s)
 		delErr := s.Delete()
 		s.Close()
-		if delErr != nil {
+		// Already marked (an earlier removal while the Services window held
+		// the entry open): it goes once that lets go. Returning here left the
+		// entry looking installed and every later removal failing.
+		if delErr != nil && !errors.Is(delErr, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
 			return fmt.Errorf(i18n.T("hizmet silinemedi: %w", "delete service: %w"), delErr)
 		}
 	}
 	_ = (&sysdns.Manager{File: p.DNSSaved}).Release()
 	_ = os.Remove(p.Sock)
+	// A WARP client AutoDPI put in proxy mode goes back to its own mode.
+	warp.Forget(p.Config, i18n.T)
 	// An update waiting to be confirmed ends here, with the copies it kept.
 	update.Forget(p)
 	removeFirewallRules(p)
@@ -451,16 +467,19 @@ func ourPrograms(p paths.Set) []string {
 
 // removeOrDefer deletes path; a running executable cannot be deleted on
 // Windows, so it is renamed aside and deleted at the next reboot instead.
+// Only the aside name is queued: a queued entry for path itself would delete
+// whatever an install before that reboot puts there. When even the rename
+// fails (another program holds the file for a while), the file stays; the
+// next install overwrites it.
 func removeOrDefer(path string) {
 	if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	aside := path + asideSuffix
 	_ = os.Remove(aside)
-	if os.Rename(path, aside) == nil {
-		path = aside
+	if renameRetry(path, aside) == nil {
+		deleteAtReboot(aside)
 	}
-	deleteAtReboot(path)
 }
 
 // deleteAsideSoon deletes what removeOrDefer set aside a few seconds after
@@ -510,6 +529,10 @@ func Describe() string {
 	}
 	return stateText(stateName(st.State))
 }
+
+// Installed reports whether the service is installed: here a stopped one is
+// described too.
+func Installed() bool { return Describe() != "" }
 
 func stateName(s svc.State) string {
 	switch s {
@@ -632,10 +655,13 @@ func RestartService() error {
 			// The emergency brake turns the recovery actions off before it
 			// stops the service (restore-network.ps1). One pulled while the
 			// service was restarting must not be undone by this helper.
-			if acts, err := s.RecoveryActions(); err == nil && len(acts) == 0 {
+			if acts, err := s.RecoveryActions(); err == nil && !slices.ContainsFunc(acts, func(a mgr.RecoveryAction) bool { return a.Type == mgr.ServiceRestart }) {
 				return nil
 			}
-			return s.Start()
+			// "Stopped" comes a moment before the process is gone.
+			if err := s.Start(); !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+				return err
+			}
 		}
 	}
 	return errors.New(i18n.T("servis durmadı; yeniden başlatılamadı", "the service did not stop; it was not started again"))

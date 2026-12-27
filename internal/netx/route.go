@@ -48,11 +48,6 @@ func foreignRoute(out, own string) string {
 	return ""
 }
 
-// HasGlobalIPv6 reports whether iface carries an IPv6 address that can be
-// routed on the internet. That is a hint, not proof: a phone hotspot hands out
-// addresses its uplink never carries (see GlobalIPv6Prefixes).
-func HasGlobalIPv6(iface string) bool { return len(GlobalIPv6Prefixes(iface)) > 0 }
-
 // GlobalIPv6Prefixes lists the /64 prefixes of iface's internet-routable IPv6
 // addresses, sorted. Prefixes, not addresses: the temporary (privacy) address
 // changes every day on the same network.
@@ -136,6 +131,32 @@ func InterfaceWithIP(ip string) string {
 	return ""
 }
 
+// Attached reports whether the machine has an address on any network, with a
+// default route or without; the interface that carries tun does not count.
+func Attached(tun string) bool {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return true
+	}
+	for _, ifc := range ifs {
+		if ifc.Flags&net.FlagUp == 0 {
+			continue
+		}
+		found, ours := false, false
+		addrs, _ := ifc.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				ours = ours || n.IP.String() == tun
+				found = found || n.IP.IsGlobalUnicast() // not loopback, not one the machine gave itself (169.254, fe80)
+			}
+		}
+		if found && !ours {
+			return true
+		}
+	}
+	return false
+}
+
 var phys struct {
 	sync.Mutex
 	at  time.Time
@@ -143,15 +164,63 @@ var phys struct {
 	v   Iface
 }
 
+// lastRoute is DefaultRoute's latest answer. The network monitor, the
+// dialer (Physical) and the capture loop all want it; on macOS each asking
+// is a route(8) process, and each kept its own copy, so the same question
+// was put two or three times in the same half minute.
+var lastRoute struct {
+	sync.Mutex
+	at        time.Time
+	gen       uint64
+	iface, gw string
+	err       error
+}
+
+// DefaultRoute returns the interface and gateway of the system default route.
+// With a full-tunnel VPN or our own TUN up, this still names the physical
+// interface because those only add more specific 0/1 and 128/1 routes. It
+// always asks the system; RecentDefaultRoute reuses the answer.
+func DefaultRoute() (iface, gateway string, err error) {
+	gen := RouteGen() // read first: a change while it is asked makes the answer stale at once
+	iface, gateway, err = defaultRoute()
+	lastRoute.Lock()
+	lastRoute.at, lastRoute.gen, lastRoute.iface, lastRoute.gw, lastRoute.err = time.Now(), gen, iface, gateway, err
+	lastRoute.Unlock()
+	return iface, gateway, err
+}
+
+// recentRoute is DefaultRoute's latest answer while the routing table has not
+// changed since and it is younger than ttl, otherwise a new one; with the
+// time it was given and the route generation it holds for.
+func recentRoute(ttl time.Duration) (at time.Time, gen uint64, iface, gw string, err error) {
+	gen = RouteGen()
+	lastRoute.Lock()
+	at, iface, gw, err = lastRoute.at, lastRoute.iface, lastRoute.gw, lastRoute.err
+	fresh := !at.IsZero() && lastRoute.gen == gen && time.Since(at) < ttl
+	lastRoute.Unlock()
+	if !fresh {
+		iface, gw, err = DefaultRoute()
+		at = time.Now()
+	}
+	return at, gen, iface, gw, err
+}
+
+// RecentDefaultRoute is DefaultRoute, answered from the latest asking while
+// the routing table has not changed since and it is younger than ttl.
+func RecentDefaultRoute(ttl time.Duration) (iface, gateway string, err error) {
+	_, _, iface, gateway, err = recentRoute(ttl)
+	return iface, gateway, err
+}
+
 // Physical returns the interface behind the default route, cached briefly.
 func Physical() (Iface, error) {
 	phys.Lock()
 	defer phys.Unlock()
-	gen := RouteGen()
-	if phys.v.Name != "" && phys.gen == gen && time.Since(phys.at) < CacheTTL(3*time.Second) {
+	ttl := CacheTTL(3 * time.Second)
+	if phys.v.Name != "" && phys.gen == RouteGen() && time.Since(phys.at) < ttl {
 		return phys.v, nil
 	}
-	name, _, err := DefaultRoute()
+	at, gen, name, _, err := recentRoute(ttl)
 	if err != nil {
 		return Iface{}, err
 	}
@@ -159,8 +228,16 @@ func Physical() (Iface, error) {
 	if err != nil {
 		return Iface{}, err
 	}
-	phys.v, phys.at, phys.gen = Iface{Name: name, Index: ifc.Index}, time.Now(), gen
+	phys.v, phys.at, phys.gen = Iface{Name: name, Index: ifc.Index}, at, gen
 	return phys.v, nil
+}
+
+// lastPhysical is Physical's latest answer, however old; the zero Iface when
+// there has been none.
+func lastPhysical() Iface {
+	phys.Lock()
+	defer phys.Unlock()
+	return phys.v
 }
 
 // InvalidatePhysical forces the next Physical call to re-read the route table.
@@ -168,4 +245,7 @@ func InvalidatePhysical() {
 	phys.Lock()
 	phys.at = time.Time{}
 	phys.Unlock()
+	lastRoute.Lock()
+	lastRoute.at = time.Time{}
+	lastRoute.Unlock()
 }

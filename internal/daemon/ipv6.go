@@ -26,6 +26,7 @@ const (
 	v6Recheck = 5 * time.Minute // how long "works" is trusted
 	v6Retry   = 2 * time.Minute // how long "does not work" is
 	v6Dial    = 2 * time.Second
+	v6Back    = 15 * time.Second // how long a running capture waits for IPv6 that went (see reconcile)
 )
 
 // Variables so that tests need not wait.
@@ -82,16 +83,17 @@ func v6Targets(servers []string) []string {
 	return out
 }
 
-// v6Reach reports whether any target accepts a TCP connection over the
-// physical interface within v6Dial. A variable so that tests need no network.
-var v6Reach = func(ctx context.Context, targets []string) bool {
-	ctx, cancel := context.WithTimeout(ctx, v6Dial)
+// v6Reach reports whether any target, IPv6 or IPv4, accepts a TCP connection
+// over the physical interface within wait. A variable so that tests need no
+// network.
+var v6Reach = func(ctx context.Context, targets []string, wait time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	dial := &netx.Dialer{Timeout: v6Dial}
+	dial := &netx.Dialer{Timeout: wait}
 	res := make(chan bool, len(targets))
 	for _, t := range targets {
 		go func() {
-			c, err := dial.DialContext(ctx, "tcp6", t)
+			c, err := dial.DialContext(ctx, "tcp", t)
 			if err == nil {
 				c.Close()
 			}
@@ -106,12 +108,27 @@ var v6Reach = func(ctx context.Context, targets []string) bool {
 	return false
 }
 
+// resolverAddrs are the configured resolvers as they are asked for names.
+func resolverAddrs(servers []string) (out []string) {
+	for _, t := range probeTargetsFor(servers) {
+		out = append(out, t.addr)
+	}
+	return out
+}
+
 // v6Prefixes lists an interface's routable IPv6 prefixes. A variable so that
 // tests need no interface.
 var v6Prefixes = netx.GlobalIPv6Prefixes
 
 type v6State struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+	// The interface's prefixes as last read, good while no address or route
+	// has changed since (gen, as in memo): the capture loop asks every pass.
+	iface    string
+	prefixes []string
+	gen      uint64
+	read     time.Time
+
 	key    string    // interface and its routable prefixes the answer is for
 	works  bool      // the answer in force
 	at     time.Time // when it was last looked at
@@ -136,12 +153,20 @@ type v6State struct {
 // sooner in the first half minute on a network, when an address may simply
 // not have been ready).
 func (d *Daemon) ipv6Works(iface string) bool {
-	prefixes := v6Prefixes(iface)
 	s := &d.v6
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gen := netx.RouteGen(); s.iface != iface || s.gen != gen || time.Since(s.read) >= netx.CacheTTL(0) {
+		s.prefixes, s.iface, s.gen, s.read = v6Prefixes(iface), iface, gen, time.Now()
+	}
+	prefixes := s.prefixes
 	if len(prefixes) == 0 {
-		s.key, s.works, s.doubts = "", false, 0
+		// That the last ones worked stays known: after a drop of the link the
+		// address comes back seconds late, on a line that is slow just then,
+		// and asked like a new network it was found not to work.
+		if !s.works {
+			s.key = ""
+		}
 		return false
 	}
 	key := iface + "|" + strings.Join(prefixes, ",")
@@ -165,18 +190,27 @@ func (d *Daemon) ipv6Works(iface string) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, done := d.checkContext(ctx)
+	defer done()
 	targets := v6Targets(d.cfg.DoHServers)
-	ok := v6Reach(ctx, targets)
+	wait := v6Dial
+	if same && s.works {
+		// As long as a health check waits: under a download connecting takes
+		// seconds, and two slow looks rebuilt the capture, and once more two
+		// minutes later when the line was itself again.
+		wait = d.checkWait()
+	}
+	ok := v6Reach(ctx, targets, wait)
 	if !same && ok {
 		// Twice before a new network's IPv6 is believed.
 		select {
 		case <-time.After(v6Confirm):
 		case <-ctx.Done():
 		}
-		ok = v6Reach(ctx, targets)
+		ok = v6Reach(ctx, targets, wait)
 	}
 	if ctx.Err() != nil {
-		return same && s.works // shutting down: a check cut short says nothing
+		return same && s.works // a look cut short says nothing
 	}
 	now := time.Now()
 	switch {
@@ -185,6 +219,10 @@ func (d *Daemon) ipv6Works(iface string) bool {
 		d.v6Log(iface, prefixes, ok)
 	case ok == s.works:
 		s.doubts = 0
+	case s.works && !v6Reach(ctx, resolverAddrs(d.cfg.DoHServers), wait):
+		// The resolvers' own addresses do not answer either: the line stalls,
+		// which is no news about IPv6. Two looks into a stall of half a minute
+		// rebuilt the capture that is kept through one, and once more after it.
 	default:
 		if s.doubts++; s.doubts >= 2 {
 			s.works, s.doubts = ok, 0
@@ -206,7 +244,7 @@ func (d *Daemon) v6Log(iface string, prefixes []string, ok bool) {
 // expire makes the next look probe again (the network came back).
 func (s *v6State) expire() {
 	s.mu.Lock()
-	s.at = time.Time{}
+	s.at, s.read = time.Time{}, time.Time{}
 	s.mu.Unlock()
 }
 

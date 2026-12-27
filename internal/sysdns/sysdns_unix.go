@@ -25,6 +25,9 @@ type saved struct {
 	Servers []string `json:"servers"` // empty: the DHCP-provided resolver
 	// At is set on a record that was set aside (see leave).
 	At time.Time `json:"at,omitempty"`
+	// Location is the network location the record was taken on, "" when it
+	// could not be read.
+	Location string `json:"location,omitempty"`
 }
 
 // leftFor is how long a record that was set aside still counts.
@@ -40,6 +43,15 @@ func (m *Manager) leave(s *saved) {
 	s.At = time.Now()
 	b, _ := json.Marshal(s)
 	_ = fsx.WriteFile(m.File+".left", b, 0o600)
+}
+
+// location is the network location in use, "" when it cannot be read.
+func (m *Manager) location() string {
+	out, err := m.run("-getcurrentlocation")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
 }
 
 func (m *Manager) left() *saved {
@@ -100,9 +112,10 @@ type Manager struct {
 	Log  *slog.Logger
 
 	// Run executes networksetup; Flush clears the resolver caches. Tests
-	// replace both.
-	Run   func(args ...string) (string, error)
-	Flush func()
+	// replace both, and Resolv, which reads the resolvers in use (Moved).
+	Run    func(args ...string) (string, error)
+	Flush  func()
+	Resolv func() ([]byte, error)
 
 	// mu keeps Take and Release whole: the daemon's shutdown may release
 	// while the engage loop is taking, and interleaved they could leave the
@@ -328,30 +341,36 @@ func (m *Manager) Take(iface string) error {
 		if err != nil {
 			return err
 		}
-		if !slices.Equal(orig, []string{Capture}) {
-			// It reads as something else: nothing of ours is left on it.
-			_ = os.Remove(m.File + ".left")
-		} else if l := m.left(); l != nil {
+		if l := m.left(); l != nil && slices.Equal(orig, []string{Capture}) {
 			// Our own address, from a hold whose record was set aside: what
 			// to go back to is what that record says, not this.
 			if gone, gerr := m.serviceGone(l.Service); l.Service == service || (gerr == nil && gone) {
 				orig = l.Servers
 				_ = os.Remove(m.File + ".left")
 			}
+		} else if l != nil && l.Service == service && l.Location != "" && l.Location == m.location() {
+			// Where it was taken reads as something else: nothing of ours is
+			// left there. On another location the record stays.
+			_ = os.Remove(m.File + ".left")
 		}
-		b, _ := json.Marshal(saved{Service: service, Servers: orig})
-		// In one step: a power cut must leave the old file or the new one.
-		// And on disk before the resolver changes: this record is the only
-		// way back to the user's own setting.
-		if err := fsx.WriteFile(m.File, b, 0o600); err != nil {
+		if err := m.save(service, orig); err != nil {
 			return err
 		}
-		// A second copy: the record is the only thing that knows what the
-		// user's own setting was, and without it the way back is a guess
-		// (recoverLost).
-		_ = fsx.WriteFile(m.File+".bak", b, 0o600)
-	} else if now, err := m.servers(service); err == nil && slices.Equal(now, []string{Capture}) {
-		return nil // already ours
+	} else if now, err := m.servers(service); err == nil {
+		if slices.Equal(now, []string{Capture}) {
+			return nil // already ours
+		}
+		// Changed since: by hand, or it is another network location's setting,
+		// which may well be the same one. That is what to go back to from here
+		// on; the record so far is set aside for the location it was taken on.
+		// (The same setting on the same location is a take that failed half
+		// way.)
+		if !slices.Equal(now, cur.Servers) || cur.Location == "" || cur.Location != m.location() {
+			m.leave(cur)
+			if err := m.save(service, now); err != nil {
+				return err
+			}
+		}
 	}
 	if err := m.set(service, []string{Capture}); err != nil {
 		return err
@@ -359,6 +378,50 @@ func (m *Manager) Take(iface string) error {
 	m.flush()
 	m.log().Info("system resolver captured", "service", service, "dns", Capture)
 	return nil
+}
+
+// save writes the record of what service had before.
+func (m *Manager) save(service string, orig []string) error {
+	b, _ := json.Marshal(saved{Service: service, Servers: orig, Location: m.location()})
+	// In one step: a power cut must leave the old file or the new one.
+	// And on disk before the resolver changes: this record is the only
+	// way back to the user's own setting.
+	if err := fsx.WriteFile(m.File, b, 0o600); err != nil {
+		return err
+	}
+	// A second copy: the record is the only thing that knows what the
+	// user's own setting was, and without it the way back is a guess
+	// (recoverLost).
+	_ = fsx.WriteFile(m.File+".bak", b, 0o600)
+	return nil
+}
+
+// resolvConf is where macOS writes the resolvers in use. Reading it starts no
+// program, as asking networksetup does.
+const resolvConf = "/var/run/resolv.conf"
+
+// Moved reports whether the system asks a resolver that is reached around the
+// TUN: one on the local network, say, set after Take. A public IPv4 address,
+// ours or one the user prefers, goes through the TUN and is answered there.
+func (m *Manager) Moved() bool {
+	read := m.Resolv
+	if read == nil {
+		read = func() ([]byte, error) { return os.ReadFile(resolvConf) }
+	}
+	b, err := read()
+	if err != nil {
+		return false
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		f := strings.Fields(ln)
+		if len(f) < 2 || f[0] != "nameserver" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(f[1]); err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+			return true
+		}
+	}
+	return false
 }
 
 // Release restores the saved settings, if we hold any. Safe to call any time.

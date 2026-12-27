@@ -1,6 +1,10 @@
 package report
 
-import "os"
+import (
+	"os"
+
+	"golang.org/x/sys/windows"
+)
 
 // winSystem is what Windows says about the things that decide whether
 // AutoDPI works: the Windows version, the service's own record, the DNS
@@ -12,7 +16,7 @@ const winSystem = `
 '--- NRPT'
 Get-DnsClientNrptRule -ErrorAction SilentlyContinue | ForEach-Object { '{0} -> {1}' -f ($_.Namespace -join ','), ($_.NameServers -join ',') }
 '--- hosts'
-Get-Content "$env:windir\System32\drivers\etc\hosts" -ErrorAction SilentlyContinue | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' }
+Get-Content "$([Environment]::SystemDirectory)\drivers\etc\hosts" -ErrorAction SilentlyContinue | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' }
 '--- DNS servers'
 Get-DnsClientServerAddress -ErrorAction SilentlyContinue | Where-Object ServerAddresses | ForEach-Object { '{0} ({1}): {2}' -f $_.InterfaceAlias, $_.AddressFamily, ($_.ServerAddresses -join ',') }
 '--- port 53'
@@ -23,7 +27,7 @@ Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Fo
 '--- metrics'
 Get-NetIPInterface -AddressFamily IPv4 -ConnectionState Connected -ErrorAction SilentlyContinue | Sort-Object InterfaceMetric | ForEach-Object { '{0}: {1}' -f $_.InterfaceAlias, $_.InterfaceMetric }
 '--- WinHTTP proxy'
-netsh winhttp show proxy
+& "$([Environment]::SystemDirectory)\netsh.exe" winhttp show proxy
 '--- user proxy (WinINET, what browsers use)'
 Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue | ForEach-Object { 'ProxyEnable={0} ProxyServer={1} AutoConfigURL={2}' -f $_.ProxyEnable, $_.ProxyServer, $_.AutoConfigURL }
 `
@@ -52,14 +56,16 @@ func ps(script string) []string {
 }
 
 func system() []sysCmd {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
+	// Not by the SystemRoot variable: this may run as administrator, with an
+	// environment the user can write.
+	sys32, err := windows.GetSystemDirectory()
+	if err != nil {
+		sys32 = `C:\Windows\System32`
 	}
-	shell := root + `\System32\WindowsPowerShell\v1.0\powershell.exe`
+	shell := sys32 + `\WindowsPowerShell\v1.0\powershell.exe`
 	return []sysCmd{
-		{"windows.txt", root + `\System32\cmd.exe`, []string{"/c", "ver"}},
-		{"service.txt", root + `\System32\sc.exe`, []string{"queryex", "AutoDPI"}},
+		{"windows.txt", sys32 + `\cmd.exe`, []string{"/c", "ver"}},
+		{"service.txt", sys32 + `\sc.exe`, []string{"queryex", "AutoDPI"}},
 		{"dns.txt", shell, ps(winSystem)},
 		{"defender.txt", shell, ps(winDefender)},
 		{"service-events.txt", shell, ps(winEvents)},

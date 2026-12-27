@@ -115,8 +115,8 @@ var askRemove = func(ctx context.Context) (remove, said bool) {
 	cctx, cancel := context.WithTimeout(ctx, appAskFor+time.Minute)
 	defer cancel()
 	// In the user's session and as the user, never a window owned by root.
-	out, err := exec.CommandContext(cctx, "/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u", "#"+uid, "/usr/bin/osascript", "-e", script).CombinedOutput()
-	return readAnswer(string(out), err, gone)
+	out, _ := exec.CommandContext(cctx, "/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u", "#"+uid, "/usr/bin/osascript", "-e", script).CombinedOutput()
+	return readAnswer(string(out), gone)
 }
 
 // removeQuestion is the dialog as AppleScript, and the label of the button
@@ -131,7 +131,7 @@ func removeQuestion() (script, gone string) {
 
 // readAnswer reads osascript's result: the button pressed, "gave up:true"
 // when nobody did, an error -128 for the cancel button (keep).
-func readAnswer(out string, err error, gone string) (remove, said bool) {
+func readAnswer(out, gone string) (remove, said bool) {
 	if strings.Contains(out, "gave up:true") {
 		return false, false
 	}
@@ -141,7 +141,6 @@ func readAnswer(out string, err error, gone string) (remove, said bool) {
 	if strings.Contains(out, "button returned:") || strings.Contains(out, "-128") {
 		return false, true
 	}
-	_ = err
 	return false, false // the dialog could not be shown at all
 }
 

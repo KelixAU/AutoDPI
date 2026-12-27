@@ -21,8 +21,10 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Shuushi0/AutoDPI/internal/fsx"
 	"github.com/Shuushi0/AutoDPI/internal/i18n"
 	"github.com/Shuushi0/AutoDPI/internal/version"
 )
@@ -33,8 +35,8 @@ func Name() string { return i18n.T("autodpi-rapor.zip", "autodpi-report.zip") }
 
 // Warning is what the user must read before the file leaves the computer.
 func Warning() string {
-	return i18n.T("Rapor, açtığınız sitelerin adlarını (liste ve günlük), ağınızın adını ve DNS ayarlarınızı içerir. Paylaşmadan önce içine bakın; herkese açık bir yere (GitHub sorunu, forum) koymayın, yalnızca yardım isteyeceğiniz kişiye gönderin.",
-		"The report holds the names of sites you opened (the list and the log), the name of your network and your DNS settings. Look inside before you share it; do not put it anywhere public (a GitHub issue, a forum), send it only to the person you are asking for help.")
+	return i18n.T("Rapor, açtığınız sitelerin adlarını (liste ve günlük), ağınızın adını, DNS ve proxy ayarlarınızı içerir. Paylaşmadan önce içine bakın; herkese açık bir yere (GitHub sorunu, forum) koymayın, yalnızca yardım isteyeceğiniz kişiye gönderin.",
+		"The report holds the names of sites you opened (the list and the log), the name of your network, and your DNS and proxy settings. Look inside before you share it; do not put it anywhere public (a GitHub issue, a forum), send it only to the person you are asking for help.")
 }
 
 // Dir is where a report goes when no place is named: the desktop of the
@@ -117,7 +119,10 @@ func Write(ctx context.Context, file, self string, logs []string) (string, error
 	if err := z.Close(); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(file, buf.Bytes(), 0o600); err != nil {
+	// Beside the place and renamed onto it, never written through what is
+	// there: under sudo this is root writing in the user's folder, and a link
+	// of that name led the write, and the change of owner below, to its target.
+	if err := fsx.WriteFile(file, buf.Bytes(), 0o600); err != nil {
 		return "", err
 	}
 	// Written under sudo, it must still be the user's to open and delete.
@@ -131,14 +136,20 @@ func Write(ctx context.Context, file, self string, logs []string) (string, error
 
 // Home folders carry the user's name (Windows logs the path of a driver
 // sing-box unpacked under one, for example); the name is left out of every
-// part.
-var homes = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b([a-z]:\\{1,2}users\\{1,2})[^\\\r\n"']+`), // also as quoted in the log, with doubled backslashes
-	regexp.MustCompile(`(/Users/)[^/\r\n"']+`),
-}
+// part. A quote ends the name, except an apostrophe inside it (a Windows
+// account called O'Brien left "Brien" in the report); any case and either
+// slash, as Windows takes them. Compiled on first use: \pL alone is about
+// 90 KB, and every start of the program (guard, each command) would pay it
+// for a report it rarely makes.
+var homes = sync.OnceValue(func() []*regexp.Regexp {
+	return []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b([a-z]:\\{1,2}users\\{1,2})(?:[^\\/\r\n"']|'\pL)+`), // also as quoted in the log, with doubled backslashes
+		regexp.MustCompile(`(?i)(/Users/)(?:[^/\\\r\n"']|'\pL)+`),
+	}
+})
 
 func scrub(b []byte) []byte {
-	for _, re := range homes {
+	for _, re := range homes() {
 		b = re.ReplaceAll(b, []byte("${1}<user>"))
 	}
 	return b

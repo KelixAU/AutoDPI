@@ -69,6 +69,22 @@ type Validator struct {
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	// Same reports whether the network is still the one we started on.
 	Same func() bool
+	// First names an engine to ask before the others, whatever its place: the
+	// one a listed site is on, when it is to keep it as long as it works. Never
+	// the tunnel, which is asked last always.
+	First string
+}
+
+// ladder is the engines in the order they are asked.
+func (v *Validator) ladder() []observer.Engine {
+	es := v.Engines()
+	for i, e := range es {
+		if e.Name == v.First && i > 0 && !e.Tunnel {
+			out := append([]observer.Engine{e}, es[:i]...)
+			return append(out, es[i+1:]...)
+		}
+	}
+	return es
 }
 
 // A target is Blocked only when a direct attempt was reset or answered with
@@ -110,6 +126,15 @@ func (v *Validator) Check(ctx context.Context, host string, ips []netip.Addr, al
 				return out // clean here, but "here" is no longer that network
 			}
 			out.Kind = Clean
+			if all {
+				// `autodpi test --all` promises every engine; on a site that
+				// opens directly it used to answer with none. Clean stays the
+				// verdict, and no engine is named for it.
+				for _, e := range v.ladder() {
+					p := &probe.Prober{Dial: probe.ViaSocks(e.At(ctx)), Roots: v.Direct.Roots, Timeout: v.Direct.Timeout}
+					out.Engines[e.Name] = p.TLS(ctx, addr(i), host).String()
+				}
+			}
 			return out
 		}
 	}
@@ -136,8 +161,16 @@ func (v *Validator) Check(ctx context.Context, host string, ips []netip.Addr, al
 	}
 
 	partial := "" // first engine that opened only the TLS 1.3 handshake
-	for _, e := range v.Engines() {
-		p := &probe.Prober{Dial: probe.ViaSocks(e.Addr), Roots: v.Direct.Roots, Timeout: v.Direct.Timeout}
+	for _, e := range v.ladder() {
+		// The tunnel is the last resort: where another engine opens the site
+		// with TLS 1.3, that engine keeps it, and a TLS 1.2 connection goes
+		// over to the tunnel by itself when it fails there (the observer).
+		// Chosen here it would carry the site's TLS 1.3 traffic as well.
+		lastResort := e.Tunnel && partial != ""
+		if (lastResort || e.For != nil && !e.For(host)) && !all {
+			continue
+		}
+		p := &probe.Prober{Dial: probe.ViaSocks(e.At(ctx)), Roots: v.Direct.Roots, Timeout: v.Direct.Timeout}
 		r := p.TLS(ctx, addr(target), host)
 		out.Engines[e.Name] = r.String()
 		if r.Outcome != probe.OK {
@@ -151,7 +184,7 @@ func (v *Validator) Check(ctx context.Context, host string, ips []netip.Addr, al
 			}
 			continue
 		}
-		if out.Engine == "" {
+		if out.Engine == "" && !lastResort {
 			out.Engine = e.Name
 			if !all {
 				break

@@ -71,6 +71,8 @@ type Status struct {
 	// Conflict names another DPI-bypass program that is running (GoodbyeDPI,
 	// zapret): the apps show it in red with a button that stops it.
 	Conflict string `json:"conflict,omitempty"`
+	// Warp is Cloudflare WARP as the last engine: the apps' WARP row.
+	Warp *WarpStatus `json:"warp,omitempty"`
 }
 
 type NetworkList struct {
@@ -82,6 +84,12 @@ type NetworkList struct {
 
 type ListResult struct {
 	Networks []NetworkList `json:"networks"`
+	// Rev names this answer. A client that sends it back with its next
+	// request gets Same and no networks while nothing has changed: the apps
+	// ask every few seconds, and the list was copied, sorted, sent and read
+	// again each time.
+	Rev  string `json:"rev,omitempty"`
+	Same bool   `json:"same,omitempty"`
 }
 
 type TestResult struct {
@@ -136,9 +144,10 @@ func (d *Daemon) statusIn(T func(tr, en string) string) Status {
 	return Status{
 		Version: Version, Build: version.Build(), PID: os.Getpid(), State: state, Detail: statusDetail(detail, []string{health, engine, d.configLine(T)}, findings),
 		Uptime:     max(wallSince(d.started), 0).Round(time.Second).String(), // asleep counts: it is how long ago the service started
-		SingBoxPID: pid, Network: net, Entries: len(d.st.List(net.Key)), Open: d.openCount(),
+		SingBoxPID: pid, Network: net, Entries: d.st.Count(net.Key), Open: d.openCount(),
 		Engines: d.engineNames(), Observer: d.obs.Stats(), Embedded: embedded.Embedded(),
 		Update: upd, Findings: findings, TrialLeft: d.trialLeft(), Conflict: tool,
+		Warp: d.warpStatus(),
 	}
 }
 
@@ -169,12 +178,19 @@ func (d *Daemon) handle(ctx context.Context, r ipc.Request) (any, error) {
 
 	case "list":
 		cur := d.st.Resolve(d.sys.network().Key) // a known router's gateway key stands for its AS network
-		var out ListResult
+		// Taken before the list is read: a change meanwhile only makes the
+		// next answer a full one. This run's start is part of it, so a
+		// restarted service's count is never taken for the old one's.
+		rev := fmt.Sprintf("%d.%d.%t.%s", d.started.UnixNano(), d.st.Rev(), r.All, cur)
+		if r.Rev == rev {
+			return ListResult{Rev: rev, Same: true}, nil
+		}
+		out := ListResult{Rev: rev}
 		for _, n := range d.st.Networks() {
 			if !r.All && n.Key != cur {
 				continue
 			}
-			out.Networks = append(out.Networks, NetworkList{Key: n.Key, Label: n.Label, Current: n.Key == cur, Entries: d.st.List(n.Key)})
+			out.Networks = append(out.Networks, NetworkList{Key: n.Key, Label: worded(n.Label, r.T("tr", "en") == "tr"), Current: n.Key == cur, Entries: d.st.List(n.Key)})
 		}
 		sort.SliceStable(out.Networks, func(i, j int) bool { return out.Networks[i].Current && !out.Networks[j].Current })
 		return out, nil
@@ -227,7 +243,10 @@ func (d *Daemon) handle(ctx context.Context, r ipc.Request) (any, error) {
 			return nil, fmt.Errorf(r.T("geçersiz host %q", "invalid host %q"), r.Host)
 		}
 		started := time.Now()
-		v := d.sys.check(ctx, d.sys.network().Key, host, nil, r.All)
+		d.mu.Lock()
+		delete(d.warpNo, host) // somebody wants to know now
+		d.mu.Unlock()
+		v := d.sys.check(ctx, d.sys.network().Key, host, nil, "", r.All)
 		res := TestResult{Host: host, Verdict: v.Kind.String(), Engine: v.Engine, Engines: v.Engines}
 		if out, ok := res.Engines["tlsspoof"]; ok && !strings.HasPrefix(out, "ok") {
 			if why := d.spoofReason(started); why != "" {
@@ -252,6 +271,14 @@ func (d *Daemon) handle(ctx context.Context, r ipc.Request) (any, error) {
 			return nil, err
 		}
 		d.note(r.Cmd, "", "")
+		// The pass that takes it up may be a while: until then the apps read
+		// "paused" and offered to resume again.
+		d.mu.Lock()
+		was := d.state
+		d.mu.Unlock()
+		if r.Cmd == "resume" && was == StatePaused {
+			d.setState(StateStarting, "capture starting")
+		}
 		d.kickReconcile()
 		d.kickPause()
 		return map[string]any{"paused": r.Cmd == "pause"}, nil

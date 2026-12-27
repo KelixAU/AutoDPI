@@ -53,18 +53,6 @@ func TestArea4_DoHServerControlCharsRejected(t *testing.T) {
 	}
 }
 
-// BUG (low/medium): max_conn has no upper bound; it is passed verbatim to
-// ciadpi's -c, and the bundled ciadpi (17.3) exits with "invalid value: -c N"
-// for N >= 32768 (measured: 16384 starts, 32768 and everything above do not).
-// So a config that Validate blesses silently kills the ciadpi engine.
-func TestArea4_MaxConnUpperBound(t *testing.T) {
-	c := Default()
-	c.MaxConn = 65536
-	if err := c.Validate(); err == nil {
-		t.Errorf("max_conn=%d accepted (handed to `ciadpi -c`; the process limit is 16384 fds)", c.MaxConn)
-	}
-}
-
 // Documented behaviour: one bad field discards the WHOLE file, including the
 // good engine order. Load reports it; the daemon logs and uses defaults.
 func TestArea4_OneBadFieldDiscardsTheWholeFile(t *testing.T) {
@@ -99,25 +87,20 @@ func TestArea4_LoadEdgeFiles(t *testing.T) {
 		"float for int":    {`{"retest_hours":3.0}`, true},
 		"exp for int":      {`{"retest_hours":1e1}`, true},
 		"string for bool":  {`{"block_quic":"true"}`, true},
-		"int overflow":     {`{"max_conn":99999999999999999999}`, true},
-		"negative":         {`{"max_conn":-1}`, true},
+		"int overflow":     {`{"hedge_ms":99999999999999999999}`, true},
+		"negative":         {`{"hedge_ms":-1}`, true},
 		"dup key last win": {`{"hedge_ms":1,"hedge_ms":500}`, false},
 		"doh empty list":   {`{"doh_servers":[]}`, false},
 		"doh null":         {`{"doh_servers":null}`, false},
 		"doh blank":        {`{"doh_servers":[""]}`, true},
 		"doh scheme":       {`{"doh_servers":["https://1.1.1.1"]}`, true},
-		"warp w profile":   {`{"engines":["warp"],"warp_profile":"/x"}`, false},
-		"first byte low":   {`{"first_byte_ms":499}`, true},
-		"first byte edge":  {`{"first_byte_ms":500}`, false},
+		"warp, no proxy":   {`{"engines":["warp"],"warp_profile":"/x"}`, false}, // left out: the default engines
+		"settings gone":    {`{"first_byte_ms":1,"max_conn":1,"ciadpi_args":"x","ipv4_only":false}`, false},
 		"hedge edge lo":    {`{"hedge_ms":50}`, false},
 		"hedge edge hi":    {`{"hedge_ms":60000}`, false},
-		"max_conn 16":      {`{"max_conn":16}`, false},
-		"max_conn 15":      {`{"max_conn":15}`, true},
 		"clean_days gone":  {`{"clean_days":0}`, false},
 		"doh v6":           {`{"doh_servers":["2606:4700:4700::1111"]}`, false},
 		"doh hostname":     {`{"doh_servers":["dns.google"]}`, true},
-		"max_conn 16384":   {`{"max_conn":16384}`, false},
-		"max_conn 16385":   {`{"max_conn":16385}`, true},
 		"retest 8760":      {`{"retest_hours":8760}`, false},
 	}
 	for name, tc := range cases {
@@ -171,24 +154,6 @@ func TestArea4_ValidateIsNotMutatingAndDefaultsAreIndependent(t *testing.T) {
 	}
 }
 
-func TestArea4_CiadpiFields(t *testing.T) {
-	c := Default()
-	c.CiadpiArgs = "  -r  1+s\t--oob 1 \n -A torst "
-	got := strings.Join(c.CiadpiFields(), "|")
-	if got != "-r|1+s|--oob|1|-A|torst" {
-		t.Errorf("fields %q", got)
-	}
-	c.CiadpiArgs = ""
-	if len(c.CiadpiFields()) != 0 {
-		t.Error("empty args must yield no fields")
-	}
-	// quotes are NOT shell-parsed: a quoted argument with a space splits
-	c.CiadpiArgs = `--fake "a b"`
-	if len(c.CiadpiFields()) != 3 {
-		t.Log("ciadpi_args is split on whitespace; quoting is not supported")
-	}
-}
-
 // Entries that Validate accepts are written into the sing-box DNS server list.
 // If sing-box refuses the resulting file, the daemon cannot bring the capture
 // up at all after the next restart, which is much worse than one bad resolver.
@@ -209,7 +174,7 @@ func TestArea4_ValidatedDoHEntriesProduceAConfigSingBoxAccepts(t *testing.T) {
 		}
 		cfg, err := singbox.Build(singbox.Options{
 			Engines:      []singbox.Engine{{Name: "tlsrec", Kind: singbox.TLSRecord, Port: 21083}},
-			ObserverPort: 21082, RuleDir: dir, Tun: true, IPv4Only: true, DoH: c.DoHServers,
+			ObserverPort: 21082, RuleDir: dir, Tun: true, DoH: c.DoHServers,
 		})
 		if err != nil {
 			t.Errorf("doh %q: build: %v", h, err)

@@ -56,6 +56,7 @@ struct KindStyle {
         case "restart": return .init(symbol: "arrow.clockwise.circle.fill", color: .orange, label: loc("Yeniden başlatma", "Restart"))
         case "shutdown": return .init(symbol: "power.circle.fill", color: .red, label: loc("Kapatma", "Shutdown"))
         case "list-reset": return .init(symbol: "trash.circle.fill", color: .orange, label: loc("Liste sıfırlandı", "List reset"))
+        case "warp": return .init(symbol: "gearshape.2.fill", color: .purple, label: "WARP")
         case "update": return .init(symbol: "arrow.down.circle.fill", color: .blue, label: loc("Güncelleme", "Update"))
         default: return .init(symbol: "circle.fill", color: .gray, label: kind)
         }
@@ -100,6 +101,7 @@ struct KindStyle {
             } else {
                 if store.serviceIsOlder { ServiceUpdateCard(store: store) }
                 if let end = store.trialEnd { TrialCard(store: store, end: end) }
+                if store.showsStar { StarCard(store: store) }
                 NetworkCard(status: store.status)
                 StatsRow(status: store.status)
                 // The coffee pane (the footer's cup) shows where the tabs'
@@ -112,11 +114,13 @@ struct KindStyle {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .frame(maxWidth: .infinity)
+                .overlay(alignment: .trailing) { HideSitesButton(store: store) }
 
                 Group {
                     switch tab {
-                    case .log: LogList(entries: store.log)
-                    case .list: LearnedList(list: store.currentList, query: queryState.projectedValue)
+                    case .log: LogList(store: store, entries: store.log)
+                    case .list: LearnedList(store: store, list: store.currentList, query: queryState.projectedValue)
                     case .coffee: CoffeePane()
                     }
                 }
@@ -146,7 +150,7 @@ struct KindStyle {
         }
         .padding(14)
         .frame(width: 372)
-        .background(WindowVisibilityObserver { store.setPopoverVisible($0) })
+        .background(WindowVisibilityObserver { store.setPopoverVisible($0, panel: $1) })
         .onAppear { Task { await store.refresh() } }
     }
 }
@@ -155,7 +159,9 @@ struct KindStyle {
 /// one window that is shown and hidden, and SwiftUI's own appear/disappear callbacks
 /// are not reliable for it, so the window's occlusion and key state are watched.
 struct WindowVisibilityObserver: NSViewRepresentable {
-    var onChange: (Bool) -> Void
+    /// Whether it is visible, and which observer says so: two panels (the
+    /// shield's and the main window's) each have one.
+    var onChange: (Bool, AnyObject) -> Void
 
     func makeNSView(context: Context) -> ObserverView {
         let v = ObserverView()
@@ -166,7 +172,7 @@ struct WindowVisibilityObserver: NSViewRepresentable {
     func updateNSView(_ v: ObserverView, context: Context) { v.onChange = onChange }
 
     final class ObserverView: NSView {
-        var onChange: ((Bool) -> Void)?
+        var onChange: ((Bool, AnyObject) -> Void)?
         private var tokens: [NSObjectProtocol] = []
         private var last: Bool?
 
@@ -197,7 +203,7 @@ struct WindowVisibilityObserver: NSViewRepresentable {
         private func report(_ visible: Bool) {
             guard visible != last else { return }
             last = visible
-            onChange?(visible)
+            onChange?(visible, self)
         }
 
         deinit { tokens.forEach { NotificationCenter.default.removeObserver($0) } }
@@ -382,7 +388,7 @@ struct StatsRow: View {
             HStack(spacing: 6) {
                 StatTile(value: Fmt.number(status?.entries ?? 0), label: loc("Liste", "List"))
                 StatTile(value: Fmt.number(status?.observer.direct ?? 0), label: loc("Direkt", "Direct"), tint: AppState.active.color)
-                StatTile(value: Fmt.number(status?.observer.fallback ?? 0), label: loc("Yedek motor", "Fallback engine"), tint: AppState.starting.color)
+                StatTile(value: Fmt.number((status?.observer.fallback ?? 0) + (status?.observer.listed ?? 0)), label: loc("Motor ile", "Via engine"), tint: AppState.starting.color)
             }
             if let s = status {
                 HStack(spacing: 4) {
@@ -538,6 +544,53 @@ struct TrialCard: View {
     }
 }
 
+/// Asks for a star on GitHub (AppStore.showsStar).
+struct StarCard: View {
+    @ObservedObject var store: AppStore
+
+    var body: some View {
+        Card {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color.orange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(loc("AutoDPI'ı beğendiniz mi?", "Do you like AutoDPI?"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(loc("GitHub'da yıldızlayın; daha çok kişinin bulmasına yardımcı olur.", "Star it on GitHub; it helps more people find it."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Button { store.star() } label: {
+                            Text(loc("GitHub'da yıldızla", "Star on GitHub"))
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .foregroundStyle(.white)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.accentColor))
+                        }
+                        .help(loc("GitHub sayfası tarayıcıda açılır; sağ üstteki Star düğmesine basın", "The GitHub page opens in the browser; press Star at the top right"))
+                        Button { store.starLater() } label: {
+                            Text(loc("Sonra", "Later"))
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.09)))
+                        }
+                        Spacer(minLength: 8)
+                        // Small and apart, not to be pressed by mistake.
+                        Button { store.starSaid() } label: {
+                            Text(loc("Yıldızladım", "Already starred"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .padding(.top, 4)
+                }
+            }
+        }
+    }
+}
+
 /// The service that is installed is older than this app (a newer AutoDPI was
 /// put into Applications by hand, over the old one or beside it): the app
 /// carries the newer service program and offers to put it in.
@@ -610,12 +663,14 @@ struct UnreachableCard: View {
                      : store.braked
                      ? loc("AutoDPI durduruldu ve ağ ayarlarınız (DNS) eski hâline getirildi. Yeniden açmak için Servisi başlat'a basın.", "AutoDPI was stopped and your network settings (DNS) were put back. Press Start the service to switch it back on.")
                      : (stopped
-                        ? loc("Servis kurulu ama şu an kapalı. Başlatınca engelli siteler yeniden açılır.", "The service is installed but stopped. Blocked sites open again once it is started.")
+                        ? store.programMissing
+                        ? loc("Servisin programı yerinde değil (silinmiş olabilir). Yeniden kur'a basın; yönetici parolanız bir kez sorulur, listeleriniz ve ayarlarınız kalır.", "The service's program is not in its place (it may have been deleted). Press Install again; your administrator password is asked once, your lists and settings stay.")
+                        : loc("Servis kurulu ama şu an kapalı. Başlatınca engelli siteler yeniden açılır.", "The service is installed but stopped. Blocked sites open again once it is started.")
                         : error.detail))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if case .notRunning = error, store.serviceInstalled {
+                if case .notRunning = error, store.serviceInstalled, !store.programMissing {
                     Button {
                         store.startService()
                     } label: {
@@ -629,11 +684,11 @@ struct UnreachableCard: View {
                     .buttonStyle(.plain)
                     .disabled(store.busy)
                     .help(loc("Sistem servisini başlatır (yönetici parolası sorulur)", "Starts the system service (asks for the administrator password)"))
-                } else if notInstalled, store.canInstall {
+                } else if notInstalled || stopped, store.canInstall {
                     Button {
                         store.installService()
                     } label: {
-                        Label(store.busyWith == "install" ? loc("Kuruluyor…", "Installing…") : loc("Kur", "Install"), systemImage: "arrow.down.circle.fill")
+                        Label(store.busyWith == "install" ? loc("Kuruluyor…", "Installing…") : stopped ? loc("Yeniden kur", "Install Again") : loc("Kur", "Install"), systemImage: "arrow.down.circle.fill")
                             .font(.system(size: 12, weight: .semibold))
                             .padding(.horizontal, 12).padding(.vertical, 7)
                             .frame(maxWidth: .infinity)
@@ -643,18 +698,20 @@ struct UnreachableCard: View {
                     .buttonStyle(.plain)
                     .disabled(store.busy)
                     .help(loc("Servisi kurar (yönetici parolası sorulur)", "Installs the service (asks for the administrator password)"))
-                    Button {
-                        store.startTrial()
-                    } label: {
-                        Label(store.busyWith == "trial" ? loc("Başlatılıyor…", "Starting…") : loc("5 dakika dene", "Try for 5 Minutes"), systemImage: "timer")
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .frame(maxWidth: .infinity)
-                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.08)))
+                    if notInstalled {
+                        Button {
+                            store.startTrial()
+                        } label: {
+                            Label(store.busyWith == "trial" ? loc("Başlatılıyor…", "Starting…") : loc("5 dakika dene", "Try for 5 Minutes"), systemImage: "timer")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .frame(maxWidth: .infinity)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.08)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.busy)
+                        .help(loc("Kurmadan beş dakika çalıştırır; süre dolunca kendiliğinden kapanır ve her şeyi eski hâline getirir (yönetici parolası sorulur)", "Runs for five minutes without installing; then stops by itself and puts everything back (asks for the administrator password)"))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(store.busy)
-                    .help(loc("Kurmadan beş dakika çalıştırır; süre dolunca kendiliğinden kapanır ve her şeyi eski hâline getirir (yönetici parolası sorulur)", "Runs for five minutes without installing; then stops by itself and puts everything back (asks for the administrator password)"))
                 }
                 if !notInstalled {
                     Text(loc("Durum 5 saniyede bir yeniden denetlenir.", "The state is checked again every 5 seconds."))
@@ -668,7 +725,35 @@ struct UnreachableCard: View {
 
 // MARK: - Lists
 
+/// The names of sites behind dots (AppStore.hideSites), as common.js does it.
+enum Veil {
+    static let dots = "••••••"
+    static func names(in s: String) -> String {
+        s.replacingOccurrences(of: #"(?:[\p{L}\p{N}_-]+\.)+\p{L}[\p{L}\p{N}-]+"#, with: dots, options: .regularExpression)
+    }
+    static var help: String { loc("Adı görmek için tıklayın", "Click to see the name") }
+}
+
+struct HideSitesButton: View {
+    @ObservedObject var store: AppStore
+
+    var body: some View {
+        let label = store.hideSites ? loc("Site adlarını göster", "Show the site names") : loc("Site adlarını gizle", "Hide the site names")
+        Button { store.toggleHideSites() } label: {
+            Image(systemName: store.hideSites ? "eye.slash" : "eye")
+                .font(.system(size: 12))
+                .foregroundStyle(store.hideSites ? .primary : .secondary)
+                .frame(width: 26, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
 struct LogList: View {
+    @ObservedObject var store: AppStore
     var entries: [JournalEntry]
 
     var body: some View {
@@ -678,7 +763,8 @@ struct LogList: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { i, e in
-                        LogRow(entry: e)
+                        LogRow(entry: e, veiled: store.veiled(LogRow.key(e)))
+                            .onTapGesture { store.peek(LogRow.key(e)) }
                         if i < entries.count - 1 { Divider().opacity(0.5) }
                     }
                 }
@@ -689,6 +775,14 @@ struct LogList: View {
 
 struct LogRow: View {
     var entry: JournalEntry
+    var veiled = false
+
+    static func key(_ e: JournalEntry) -> String { "\(e.time.timeIntervalSince1970) \(e.kind) \(e.subject)" }
+
+    /// Versions, networks and what went wrong with an update name no site.
+    private func shown(_ s: String) -> String {
+        veiled && entry.kind != "update" && entry.kind != "network" ? Veil.names(in: s) : s
+    }
 
     /// A state event names the state ("active"): in words, as the tray
     /// window on Windows shows it (common.js subjectOf).
@@ -702,6 +796,7 @@ struct LogRow: View {
 
     var body: some View {
         let k = KindStyle.of(entry.kind)
+        let subject = shown(subject), detail = shown(entry.detail)
         HStack(alignment: .top, spacing: 9) {
             Image(systemName: k.symbol)
                 .font(.system(size: 13))
@@ -712,7 +807,7 @@ struct LogRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                (Text(k.label).foregroundColor(k.color) + Text(entry.detail.isEmpty ? "" : "  \(entry.detail)").foregroundColor(.secondary))
+                (Text(k.label).foregroundColor(k.color) + Text(detail.isEmpty ? "" : "  \(detail)").foregroundColor(.secondary))
                     .font(.system(size: 10.5))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -725,11 +820,12 @@ struct LogRow: View {
         .padding(.vertical, 6)
         .padding(.horizontal, 2)
         .contentShape(Rectangle())
-        .help("\(k.label) · \(subject)\n\(entry.detail)")
+        .help("\(k.label) · \(subject)\n\(detail)")
     }
 }
 
 struct LearnedList: View {
+    @ObservedObject var store: AppStore
     var list: NetworkList?
     @Binding var query: String
 
@@ -741,7 +837,9 @@ struct LearnedList: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
+        // Filtered and sorted once per drawing, not again by every visible row.
+        let filtered = filtered
+        return VStack(spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
                 TextField(loc("Alan adı ara", "Search domains"), text: $query)
@@ -750,7 +848,7 @@ struct LearnedList: View {
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).accessibilityLabel(loc("Temizle", "Clear"))
                 }
                 Text(verbatim: "\(filtered.count)")
                     .font(.system(size: 10.5, design: .rounded)).monospacedDigit()
@@ -767,7 +865,8 @@ struct LearnedList: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(filtered.enumerated()), id: \.element.id) { i, e in
-                            EntryRow(entry: e)
+                            EntryRow(entry: e, veiled: store.veiled(e.domain))
+                                .onTapGesture { store.peek(e.domain) }
                             if i < filtered.count - 1 { Divider().opacity(0.5) }
                         }
                     }
@@ -779,6 +878,7 @@ struct LearnedList: View {
 
 struct EntryRow: View {
     var entry: ListEntry
+    var veiled = false
 
     var body: some View {
         HStack(spacing: 9) {
@@ -787,7 +887,7 @@ struct EntryRow: View {
                 .foregroundStyle(entry.source == "manual" ? Color.secondary : AppState.active.color)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text(entry.domain)
+                Text(veiled ? Veil.dots : entry.domain)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -803,7 +903,8 @@ struct EntryRow: View {
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 2)
-        .help(helpText)
+        .contentShape(Rectangle())
+        .help(veiled ? Veil.help : helpText)
     }
 
     private var subtitle: String {
@@ -884,13 +985,13 @@ struct FooterView: View {
                 // With no service answering (not installed, after a trial,
                 // after Remove, stopped) there is nothing to shut down, but
                 // the app must still be able to go: it is then a plain Quit.
-                Button(store.status == nil ? loc("AutoDPI'dan çık", "Quit AutoDPI") : loc("Servisi kapat ve çık", "Shut Down the Service and Quit")) { store.shutdownServiceAndQuit() }
+                Button(store.quitOnly ? loc("AutoDPI'dan çık", "Quit AutoDPI") : loc("Servisi kapat ve çık", "Shut Down the Service and Quit")) { store.shutdownServiceAndQuit() }
                     .disabled(store.busy)
                 Button(loc("Simgeyi gizle, arka planda çalışsın…", "Hide the Icon, Keep Running…")) { store.confirmHide() }
                     .disabled(!store.serviceInstalled)
                 Divider()
                 Button(loc("Destek raporu oluştur", "Create a Support Report")) { store.writeReport() }
-                    .disabled(!store.serviceInstalled || store.busy)
+                    .disabled(AppStore.reportProgram == nil || store.busy)
                 Button(loc("Acil fren: ağı eski hâline getir…", "Emergency Brake: Put the Network Back…")) { store.confirmBrake() }
                     .disabled(!store.canBrake || store.busy)
                 Button(loc("AutoDPI'ı kaldır…", "Remove AutoDPI…")) { store.confirmUninstall() }
@@ -900,6 +1001,7 @@ struct FooterView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
             .menuStyle(.borderlessButton)
+            .accessibilityLabel(loc("Güç menüsü", "Power menu"))
             .menuIndicator(.hidden)
             .frame(width: 34, height: 30)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.08)))

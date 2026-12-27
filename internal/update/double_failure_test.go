@@ -63,7 +63,7 @@ func TestTwoFailedRenamesNeverLoseTheProgram(t *testing.T) {
 	}
 	// It lets go: the next look puts the program back.
 	held = false
-	if !Heal(r.p) || r.installed() != "A" {
+	if !Heal(r.p, &s) || r.installed() != "A" {
 		t.Fatalf("not healed: installed %s", r.installed())
 	}
 	if v, a, on := r.reboot(t); v != "A" || a != Nothing || on.Pending != nil || on.Swap != nil {

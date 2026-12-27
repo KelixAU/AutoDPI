@@ -30,8 +30,12 @@ var TrayIcons = []string{
 	"f196dd6f946cf4bdaf8a137fd5f724d7",
 }
 
-// brokenConfigs matches ui.KeepOld's copies of a settings file.
-const brokenConfigs = "config.json.broken-" + eightDigits + "-" + sixDigits
+// brokenConfigs matches ui.KeepOld's copies of a settings file: the time,
+// and since 0.2.5 what os.CreateTemp puts after it (brokenConfigsNew).
+const (
+	brokenConfigs    = "config.json.broken-" + eightDigits + "-" + sixDigits
+	brokenConfigsNew = brokenConfigs + "-*"
+)
 
 const (
 	sixDigits   = "[0-9][0-9][0-9][0-9][0-9][0-9]"

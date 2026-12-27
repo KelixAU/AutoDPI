@@ -65,13 +65,14 @@ type Server struct {
 	// elsewhere, and the page then has no such button.
 	Conflict      func() string
 	StopConflicts func() error
-	// MenuBar reads how the macOS menu bar icon looks ("color": the colored
-	// shield, "text": the state written beside it) and SetMenuBar changes
-	// one. These are the menu bar app's own preferences, not config.json:
-	// they apply at once and ask for no password. macOS only: nil
-	// elsewhere, and the page has no such switches.
-	MenuBar    func() map[string]bool
-	SetMenuBar func(name string, on bool) error
+	// Looks reads how the app looks and SetLook changes one of them: on macOS
+	// the menu bar icon ("color": the colored shield, "text": the state
+	// written beside it), on Windows 11 the tray's window ("glass"). These are
+	// the app's own preferences, not config.json: they apply at once and ask
+	// for no password. The page has a switch for each name Looks returns; nil:
+	// none.
+	Looks   func() map[string]bool
+	SetLook func(name string, on bool) error
 	// Proxy finds a proxy setting left pointing at this computer (nil for
 	// none) and ClearProxy turns it off. Windows' tray app, which runs as
 	// the user whose setting it is; nil elsewhere (the macOS app has a card
@@ -80,6 +81,7 @@ type Server struct {
 	ClearProxy func() error
 
 	saveMu sync.Mutex // serialises config saves
+	hostMu sync.Mutex // held while one of the hostChanges is under way
 
 	lastUse atomic.Int64 // when the page last asked for anything (unix nanoseconds)
 	busy    atomic.Int32 // requests being answered now
@@ -185,7 +187,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tray", s.trayActions)
 	mux.HandleFunc("POST /api/tray/{action}", s.trayAction)
 	mux.HandleFunc("GET /api/status", s.passthrough(ipc.Request{Cmd: "status"}, 10*time.Second))
-	mux.HandleFunc("GET /api/list", s.passthrough(ipc.Request{Cmd: "list", All: true}, 10*time.Second))
+	mux.HandleFunc("GET /api/list", func(w http.ResponseWriter, r *http.Request) {
+		s.passthrough(ipc.Request{Cmd: "list", All: true, Rev: r.URL.Query().Get("rev")}, 10*time.Second)(w, r)
+	})
 	mux.HandleFunc("POST /api/open/reset", s.passthrough(ipc.Request{Cmd: "open-reset"}, 10*time.Second))
 	mux.HandleFunc("GET /api/log", s.passthrough(ipc.Request{Cmd: "log", N: 100}, 10*time.Second))
 	mux.HandleFunc("POST /api/pause", s.passthrough(ipc.Request{Cmd: "pause"}, 10*time.Second))
@@ -199,7 +203,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/lab", s.lab)
 	mux.HandleFunc("POST /api/conflict", s.conflict)
 	mux.HandleFunc("POST /api/conflict/stop", s.stopConflict)
-	mux.HandleFunc("POST /api/menubar", s.menuBar)
+	mux.HandleFunc("POST /api/look", s.look)
 	mux.HandleFunc("POST /api/show-state", s.showState)
 	mux.HandleFunc("POST /api/proxy", s.proxy)
 	mux.HandleFunc("POST /api/proxy/clear", s.clearProxy)
@@ -269,7 +273,7 @@ func (s *Server) page(name string) http.HandlerFunc {
 		btcQR, _ := fs.ReadFile(s.web, "qr-btc.svg")
 		usdtQR, _ := fs.ReadFile(s.web, "qr-usdt.svg")
 		page := strings.NewReplacer("{{TOKEN}}", s.Token, "{{LANG}}", i18n.Lang(),
-			"{{SPONSORS}}", donate.SponsorsURL, "{{BTC}}", donate.BTC, "{{USDT}}", donate.USDT,
+			"{{REPO}}", donate.RepoURL, "{{SPONSORS}}", donate.SponsorsURL, "{{BTC}}", donate.BTC, "{{USDT}}", donate.USDT,
 			"{{BTC_QR}}", string(btcQR), "{{USDT_QR}}", string(usdtQR)).Replace(string(b))
 		_, _ = w.Write([]byte(localize(page, i18n.Turkish())))
 	}
@@ -307,11 +311,27 @@ func (s *Server) trayActions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// hostChanges are the actions that change this computer, most of them behind
+// a permission prompt: one at a time. The settings page and the small window
+// each know only their own, so "Remove" in one could meet "Update" in the
+// other.
+var hostChanges = map[string]bool{
+	"start-service": true, "install": true, "update": true, "uninstall": true, "uninstall-purge": true,
+	"trial": true, "trial-stop": true, "trial-install": true, "brake": true,
+}
+
 func (s *Server) trayAction(w http.ResponseWriter, r *http.Request) {
 	fn := s.Tray[r.PathValue("action")]
 	if fn == nil {
 		writeErr(w, http.StatusNotFound, fmt.Errorf(i18n.T("bilinmeyen tepsi eylemi %q", "unknown tray action %q"), r.PathValue("action")))
 		return
+	}
+	if hostChanges[r.PathValue("action")] {
+		if !s.hostMu.TryLock() {
+			writeErr(w, http.StatusConflict, errors.New(i18n.T("önce süren işlem bitsin", "wait for the one under way")))
+			return
+		}
+		defer s.hostMu.Unlock()
 	}
 	if err := fn(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)

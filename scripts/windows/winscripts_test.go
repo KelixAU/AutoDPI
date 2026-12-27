@@ -88,11 +88,10 @@ foreach ($f in @('`+abs(t, "../restore-network.ps1")+`')) {
 	}
 }
 
-// The emergency brake may run inside a caller's try block. A command
-// that cannot start (the installed autodpi.exe blocked by an antivirus or
-// Smart App Control) is then a terminating error for the whole brake script:
-// nothing after it runs. Run by itself it carries on.
-func TestEmergencyBrakeSurvivesABlockedProgram(t *testing.T) {
+// Until the first install any user can make the folder under ProgramData. The
+// brake runs as administrator: it takes the language from the settings there
+// and runs nothing.
+func TestEmergencyBrakeRunsNothingFromTheInstallFolder(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in for whoami.exe is a shell script")
 	}
@@ -104,30 +103,70 @@ func TestEmergencyBrakeSurvivesABlockedProgram(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(sys, "whoami.exe"), []byte("#!/bin/sh\necho 'Mandatory Label\\High Mandatory Level S-1-16-12288'\n"), 0o755)
-	// Present but not runnable, the way a blocked program is.
-	_ = os.WriteFile(filepath.Join(pd, "autodpi.exe"), []byte("\x7fELF-not-a-program"), 0o755)
+	_ = os.WriteFile(filepath.Join(sys, "whoami.exe"), []byte("#!/bin/sh\necho 'Medium Mandatory Level S-1-16-8192'\n"), 0o755)
+	ran := filepath.Join(dir, "ran")
+	_ = os.WriteFile(filepath.Join(pd, "autodpi.exe"), []byte("#!/bin/sh\ntouch '"+ran+"'\n"), 0o755)
 	src, err := os.ReadFile("../restore-network.ps1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	brake := strings.Replace(string(src), "[Environment]::GetFolderPath('CommonApplicationData')", "'"+filepath.Join(dir, "pd")+"'", 1)
+	brake = strings.Replace(brake, "[Environment]::SystemDirectory", "'"+sys+"'", 1)
 	if err := os.WriteFile(filepath.Join(dir, "restore-network.ps1"), []byte(brake), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out := runPS(t, dir, `
-$global:did = @()
-function sc.exe { $global:did += "sc $args" }
-function cmd.exe { $global:did += "cmd $args" }
-function Stop-Service { $global:did += 'Stop-Service' }
-function Get-Service { }
-function Get-CimInstance { }
-function Clear-DnsClientCache { $global:did += 'flush' }
+	const tr, en = "Hiçbir şey değiştirilmedi", "Nothing was changed"
+	for _, c := range []struct{ env, config, want string }{
+		{"", `{"language": "tr"}`, tr}, {"", `{"language": "en"}`, en}, {"en", `{"language": "tr"}`, en}, {"tr", "not json", tr},
+	} {
+		_ = os.WriteFile(filepath.Join(pd, "config.json"), []byte(c.config), 0o644)
+		out := runPS(t, dir, "& (Join-Path $PWD 'restore-network.ps1')", "", "AUTODPI_LANG="+c.env)
+		if !strings.Contains(out, c.want) {
+			t.Errorf("AUTODPI_LANG=%q, settings %s: want %q in\n%s", c.env, c.config, c.want, out)
+		}
+	}
+	if fileExists(ran) {
+		t.Fatal("the brake ran the program it found in the install folder")
+	}
+}
+
+// A service that crashed seconds ago is started again by the service manager
+// whatever its recovery settings say by then. The brake found it "Stopped",
+// said it was done, and a few seconds later the capture was back.
+func TestEmergencyBrakeWaitsForAQueuedRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for whoami.exe is a shell script")
+	}
+	dir := t.TempDir()
+	sys := filepath.Join(dir, "sr", "System32")
+	if err := os.MkdirAll(sys, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(sys, "whoami.exe"), []byte("#!/bin/sh\necho 'Mandatory Label\\High Mandatory Level S-1-16-12288'\n"), 0o755)
+	src, err := os.ReadFile("../restore-network.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	brake := filepath.Join(dir, "restore-network.ps1")
+	if err := os.WriteFile(brake, []byte(strings.Replace(string(src), "[Environment]::SystemDirectory", "'"+sys+"'", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// %s: how the last run ended. The service is back at the fifth question.
+	const world = `
+$global:asked = 0; $global:up = $false; $global:stops = 0
+function sc.exe { }
+function cmd.exe { }
+function Get-CimInstance { param($c) if ($c -eq 'Win32_Service') { [pscustomobject]@{ State = 'Stopped'; ExitCode = %s } } }
+function Get-Service { $global:asked++; if ($global:asked -eq 5) { $global:up = $true }; [pscustomobject]@{ Status = $(if ($global:up) { 'Running' } else { 'Stopped' }) } }
+function Stop-Service { $global:stops++; $global:up = $false }
+function Clear-DnsClientCache { }
 function Find-NetRoute { }
-# Run inside a try block, as a caller that catches errors does.
-try { & (Join-Path $PWD 'restore-network.ps1') } catch { 'MENU-CATCH: ' + $_.Exception.Message }
-'DID: ' + ($global:did -join ' | ')`, "", "SystemRoot="+filepath.Join(dir, "sr"))
-	if !strings.Contains(out, "Stop-Service") || !strings.Contains(out, "flush") {
-		t.Fatalf("the brake stopped before stopping anything:\n%s", out)
+& '%s'
+"UP: $global:up STOPS: $global:stops"`
+	for exit, want := range map[string]string{"1067": "UP: False STOPS: 2", "0": "UP: False STOPS: 1"} {
+		out := runPS(t, dir, strings.Replace(strings.Replace(world, "%s", exit, 1), "%s", brake, 1), "")
+		if !strings.Contains(out, want) {
+			t.Errorf("last exit code %s: want %q in\n%s", exit, want, out)
+		}
 	}
 }

@@ -17,11 +17,11 @@ import (
 // itself gave no answer.
 func TestUnopenedSitesAreKeptForThePage(t *testing.T) {
 	d, _ := rig(t, Options{})
-	d.rememberUnopened("a.example", "1.2.3.4:443, direct timeout")
+	d.rememberUnopened("a.example", "1.2.3.4:443, direct timeout", time.Now())
 	time.Sleep(2 * time.Millisecond)
-	d.rememberUnopened("b.example", "5.6.7.8:443, direct reset")
+	d.rememberUnopened("b.example", "5.6.7.8:443, direct reset", time.Now())
 	time.Sleep(2 * time.Millisecond)
-	d.rememberUnopened("a.example", "1.2.3.4:443, direct reset")
+	d.rememberUnopened("a.example", "1.2.3.4:443, direct reset", time.Now())
 
 	got := d.unopenedList()
 	if len(got) != 2 || got[0].Host != "a.example" || got[0].Count != 2 || got[0].Detail != "1.2.3.4:443, direct reset" || got[1].Host != "b.example" {
@@ -30,7 +30,7 @@ func TestUnopenedSitesAreKeptForThePage(t *testing.T) {
 
 	// Bounded: the oldest goes.
 	for i := 0; i < unopenedMax+5; i++ {
-		d.rememberUnopened(fmt.Sprintf("n%02d.example", i), "x")
+		d.rememberUnopened(fmt.Sprintf("n%02d.example", i), "x", time.Now())
 		time.Sleep(time.Millisecond)
 	}
 	got = d.unopenedList()
@@ -52,13 +52,15 @@ func TestUnopenedSitesAreKeptForThePage(t *testing.T) {
 	}
 	d.mu.Unlock()
 	d.recordHealth(lineDown{errors.New("down")})
-	d.rememberUnopened("during.example", "x")
+	d.rememberUnopened("during.example", "x", time.Now())
 	got = d.unopenedList()
 	if len(got) != 1 || got[0].Host != "old.example" {
 		t.Fatalf("after a failed health check: %+v", got)
 	}
+	before := time.Now()
 	d.recordHealth(nil)
-	d.rememberUnopened("after.example", "x")
+	d.rememberUnopened("stalled.example", "x", before) // began while nothing answered, gave up only now
+	d.rememberUnopened("after.example", "x", time.Now())
 	if got = d.unopenedList(); len(got) != 2 || got[0].Host != "after.example" {
 		t.Fatalf("after the checks pass again: %+v", got)
 	}
@@ -66,7 +68,7 @@ func TestUnopenedSitesAreKeptForThePage(t *testing.T) {
 
 func TestUnopenedOverTheControlSocket(t *testing.T) {
 	d, _ := rig(t, Options{})
-	d.rememberUnopened("a.example", "why")
+	d.rememberUnopened("a.example", "why", time.Now())
 	r, err := d.handle(context.Background(), ipc.Request{Cmd: "unopened"})
 	if err != nil {
 		t.Fatal(err)

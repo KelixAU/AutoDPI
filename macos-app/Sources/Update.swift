@@ -76,7 +76,7 @@ extension UpdateInfo {
                 : loc("Bu bilgisayarda kurulamadı; kurulu sürüm çalışmaya devam ediyor.", "It could not be installed on this computer; the installed version keeps running.") + (instErr.isEmpty ? "" : " " + instErr)
             // The button tries the same version once more; "Update" here
             // read as if nothing had been tried.
-            return UpdateNotice(title: loc("\(v) kurulamadı", "\(v) did not install"), text: text, acts: [.install, .notes, .skip], installLabel: loc("Yeniden dene", "Try again"))
+            return UpdateNotice(title: rolledBack ? loc("\(v) geri alındı", "\(v) was taken back") : loc("\(v) kurulamadı", "\(v) did not install"), text: text, acts: [.install, .notes, .skip], installLabel: loc("Yeniden dene", "Try again"))
         }
         if !supported {
             return UpdateNotice(title: title, text: loc("Bu kurulum kendini güncelleyemiyor; yeni sürümü elle kurun.", "This install cannot update itself; install the new version by hand."), acts: [.notes])
@@ -116,13 +116,16 @@ enum UpdateFollower {
             }
             d.set(st.version, forKey: seenKey)
         }
-        if let u = st.update, !u.latest.isEmpty, !u.skipped, u.latest != d.string(forKey: announcedKey) {
+        // A version that was announced and then did not install, or was taken
+        // back, is news again: the last word was "AutoDPI was updated".
+        if let u = st.update, !u.latest.isEmpty, !u.skipped,
+           case let news = u.failed ? u.latest + " failed" : u.latest, news != d.string(forKey: announcedKey) {
             if u.failed {
-                notify(loc("AutoDPI \(u.latest) kurulamadı", "AutoDPI \(u.latest) did not install"), loc("Kurulu sürüm çalışmaya devam ediyor. Ayrıntı menü çubuğundaki AutoDPI'da.", "The installed version keeps running. The details are in AutoDPI in the menu bar."))
+                notify(u.rolledBack ? loc("AutoDPI \(u.latest) geri alındı", "AutoDPI \(u.latest) was taken back") : loc("AutoDPI \(u.latest) kurulamadı", "AutoDPI \(u.latest) did not install"), loc("Kurulu sürüm çalışmaya devam ediyor. Ayrıntı menü çubuğundaki AutoDPI'da.", "The installed version keeps running. The details are in AutoDPI in the menu bar."))
             } else {
                 notify(loc("AutoDPI \(u.latest) hazır", "AutoDPI \(u.latest) is out"), loc("Kurmak için menü çubuğundaki AutoDPI'ı açın.", "Open AutoDPI in the menu bar to install it."))
             }
-            d.set(u.latest, forKey: announcedKey)
+            d.set(news, forKey: announcedKey)
         }
     }
 

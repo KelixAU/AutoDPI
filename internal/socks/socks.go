@@ -4,6 +4,7 @@ package socks
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -48,6 +50,11 @@ func (r *Request) IP() (netip.Addr, bool) {
 	return a, err == nil
 }
 
+// readers hold the handshake's buffered readers. A flow that pipelined nothing
+// behind its request (every flow from sing-box) gives its reader back: 4 KiB
+// that each connection used to allocate.
+var readers = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
+
 // Accept runs the server half of the handshake up to and including the CONNECT
 // request. The caller answers with Reply. The returned conn replays any bytes
 // the client pipelined behind the request.
@@ -55,79 +62,99 @@ func Accept(c net.Conn) (net.Conn, *Request, error) {
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	defer c.SetDeadline(time.Time{})
 
-	br := bufio.NewReader(c)
-	var hdr [2]byte
-	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+	br := readers.Get().(*bufio.Reader)
+	br.Reset(c)
+	kept := false
+	defer func() {
+		if !kept {
+			br.Reset(nil)
+			readers.Put(br)
+		}
+	}()
+	// next takes the next n bytes (n <= 255, far below the reader's size) off
+	// the handshake, as io.ReadFull would; they are valid until the next call.
+	next := func(n int) ([]byte, error) {
+		b, err := br.Peek(n)
+		_, _ = br.Discard(len(b))
+		if err == io.EOF && len(b) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return b, err
+	}
+	hdr, err := next(2)
+	if err != nil {
 		return nil, nil, err
 	}
 	if hdr[0] != ver5 {
 		return nil, nil, fmt.Errorf("socks: unsupported version %d", hdr[0])
 	}
-	methods := make([]byte, hdr[1])
-	if _, err := io.ReadFull(br, methods); err != nil {
+	methods, err := next(int(hdr[1]))
+	if err != nil {
 		return nil, nil, err
 	}
-	noAuth := false
-	for _, m := range methods {
-		if m == 0 {
-			noAuth = true
-		}
-	}
-	if !noAuth {
+	if bytes.IndexByte(methods, 0) < 0 {
 		_, _ = c.Write([]byte{ver5, 0xff})
 		return nil, nil, errors.New("socks: no acceptable auth method")
 	}
-	if _, err := c.Write([]byte{ver5, 0}); err != nil {
+	if _, err := c.Write(noAuth); err != nil {
 		return nil, nil, err
 	}
 
-	var rq [4]byte
-	if _, err := io.ReadFull(br, rq[:]); err != nil {
+	rq, err := next(4)
+	if err != nil {
 		return nil, nil, err
 	}
 	if rq[0] != ver5 {
 		return nil, nil, fmt.Errorf("socks: bad request version %d", rq[0])
 	}
-	bc := &bufConn{Conn: c, r: br}
 	if rq[1] != cmdConnect {
-		_ = Reply(bc, RepCmdUnsupported)
+		_ = Reply(c, RepCmdUnsupported)
 		return nil, nil, fmt.Errorf("socks: unsupported command %d", rq[1])
 	}
 
 	var host string
-	switch rq[3] {
-	case atypIPv4:
-		var a [4]byte
-		if _, err := io.ReadFull(br, a[:]); err != nil {
-			return nil, nil, err
+	switch atyp := rq[3]; atyp {
+	case atypIPv4, atypIPv6:
+		n := 4
+		if atyp == atypIPv6 {
+			n = 16
 		}
-		host = netip.AddrFrom4(a).String()
-	case atypIPv6:
-		var a [16]byte
-		if _, err := io.ReadFull(br, a[:]); err != nil {
-			return nil, nil, err
-		}
-		host = netip.AddrFrom16(a).String()
-	case atypDomain:
-		n, err := br.ReadByte()
+		a, err := next(n)
 		if err != nil {
 			return nil, nil, err
 		}
-		name := make([]byte, n)
-		if _, err := io.ReadFull(br, name); err != nil {
+		ip, _ := netip.AddrFromSlice(a)
+		host = ip.String()
+	case atypDomain:
+		n, err := next(1)
+		if err != nil {
+			return nil, nil, err
+		}
+		name, err := next(int(n[0]))
+		if err != nil {
 			return nil, nil, err
 		}
 		host = string(name)
 	default:
-		_ = Reply(bc, RepAtypUnsupported)
-		return nil, nil, fmt.Errorf("socks: unsupported address type %d", rq[3])
+		_ = Reply(c, RepAtypUnsupported)
+		return nil, nil, fmt.Errorf("socks: unsupported address type %d", atyp)
 	}
-	var pb [2]byte
-	if _, err := io.ReadFull(br, pb[:]); err != nil {
+	pb, err := next(2)
+	if err != nil {
 		return nil, nil, err
 	}
-	return bc, &Request{Host: host, Port: int(pb[0])<<8 | int(pb[1])}, nil
+	req := &Request{Host: host, Port: int(pb[0])<<8 | int(pb[1])}
+	if _, ok := c.(*net.TCPConn); ok && br.Buffered() == 0 {
+		// Nothing pipelined: hand back the plain socket. A bare *net.TCPConn
+		// lets the relay wait for data without holding a buffer.
+		return c, req, nil
+	}
+	kept = true
+	return &bufConn{Conn: c, r: br}, req, nil
 }
+
+// noAuth is the method reply: no authentication.
+var noAuth = []byte{ver5, 0}
 
 // Reply answers a CONNECT request with the given code.
 func Reply(c net.Conn, code byte) error {
@@ -158,7 +185,8 @@ type Dialer interface {
 // sent as an address when it parses as an IP, otherwise as a domain.
 func Dial(ctx context.Context, d Dialer, proxy, host string, port int) (net.Conn, error) {
 	if d == nil {
-		d = &net.Dialer{}
+		// The proxies are on loopback, where the other end cannot vanish.
+		d = &net.Dialer{KeepAlive: -1}
 	}
 	c, err := d.DialContext(ctx, "tcp", proxy)
 	if err != nil {

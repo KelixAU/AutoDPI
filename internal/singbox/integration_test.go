@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,10 +75,18 @@ func TestSingBoxRoutingAndHotReload(t *testing.T) {
 	fakeAddr := fmt.Sprintf("%s:%d", fake, censorPort)
 	engine.Rewrite = map[string]string{fakeAddr: censor.Addr()}
 
-	// Observer with the same engine as its retry path.
+	// Observer with the same engine as its retry path. It is told about the
+	// list as the daemon tells it: the names under an entry are listed too.
 	events := make(chan observer.Event, 32)
+	var listed atomic.Pointer[string]
 	obs := observer.New(observer.Options{
 		Engines: func() []observer.Engine { return []observer.Engine{{Name: "ciadpi", Addr: engine.Addr()}} },
+		Listed: func(sni string) string {
+			if d := listed.Load(); d != nil && (sni == *d || strings.HasSuffix(sni, "."+*d)) {
+				return "ciadpi"
+			}
+			return ""
+		},
 		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if addr == fakeAddr {
 				addr = censor.Addr()
@@ -158,16 +168,20 @@ func TestSingBoxRoutingAndHotReload(t *testing.T) {
 		t.Fatalf("unlisted blocked flow should be repaired by the observer: %v", err)
 	}
 	e := nextEvent()
-	t.Logf("observer saw: asked=%q dest=%s sni=%q outcome=%s engine=%s", e.Asked, e.Dest, e.SNI, e.Outcome, e.Engine)
+	t.Logf("observer saw: dest=%s sni=%q outcome=%s engine=%s", e.Dest, e.SNI, e.Outcome, e.Engine)
 	if e.Outcome != observer.Fallback || e.SNI != "blocked.test" {
 		t.Fatalf("event = %+v", e)
 	}
 
-	// 2. List the domain. The same flow must now bypass the observer entirely.
+	// 2. List the domain. The same flow now starts at its engine: the real
+	// path is not tried, and a flow its own engine opens is no event.
 	before := drain(engine.Hits)
-	if err := singbox.WriteRuleSet(dir, "ciadpi", []string{"blocked.test"}); err != nil {
+	blocked := "blocked.test"
+	listed.Store(&blocked)
+	if err := singbox.WriteRuleSet(dir, "ciadpi", []string{blocked}); err != nil {
 		t.Fatal(err)
 	}
+	drain(censor.Seen)                  // the censor reads a name only on the real path: the engine splits it
 	time.Sleep(1500 * time.Millisecond) // let the file watcher fire
 	for _, sni := range []string{"blocked.test", "sub.blocked.test"} {
 		if _, err := get(sni); err != nil {
@@ -176,8 +190,14 @@ func TestSingBoxRoutingAndHotReload(t *testing.T) {
 	}
 	select {
 	case e := <-events:
-		t.Fatalf("listed domains must skip the observer, but it saw %+v (hot reload or suffix match failed)", e)
+		t.Fatalf("a listed domain its engine opens is no event, but the observer reported %+v", e)
 	case <-time.After(300 * time.Millisecond):
+	}
+	if got := obs.Stats().Listed; got != 2 {
+		t.Fatalf("the observer should have carried both listed flows through their engine, Listed=%d", got)
+	}
+	if got := drain(censor.Seen); got != 0 {
+		t.Fatalf("a listed flow tried the real path (%d times)", got)
 	}
 	if got := drain(engine.Hits); got < 2 {
 		t.Fatalf("engine should have carried both listed flows, hits=%d (before=%d)", got, before)
@@ -194,7 +214,8 @@ func TestSingBoxRoutingAndHotReload(t *testing.T) {
 		t.Fatalf("an unlisted look-alike name was sent to the engine (%d hits)", got)
 	}
 
-	// 3. Delist: back to the observer.
+	// 3. Delist: the real path first again.
+	listed.Store(nil)
 	if err := singbox.WriteRuleSet(dir, "ciadpi", nil); err != nil {
 		t.Fatal(err)
 	}

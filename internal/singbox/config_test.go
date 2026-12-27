@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -41,7 +43,7 @@ func sampleOptions(t *testing.T) Options {
 			t.Fatal(err)
 		}
 	}
-	return Options{Engines: engines, ObserverPort: 21082, RuleDir: dir, Tun: true, BlockQUIC: true, IPv4Only: true}
+	return Options{Engines: engines, ObserverPort: 21082, RuleDir: dir, Tun: true, BlockQUIC: true}
 }
 
 func check(t *testing.T, cfg []byte) {
@@ -79,25 +81,6 @@ func TestTestModeConfigValidates(t *testing.T) {
 	}
 	if strings.Contains(string(cfg), `"tun"`) {
 		t.Fatal("test mode must not open a TUN")
-	}
-	check(t, cfg)
-}
-
-func TestWireGuardTierValidates(t *testing.T) {
-	o := sampleOptions(t)
-	o.Engines = append(o.Engines, Engine{Name: "warp", Kind: WireGuard, Port: 21085})
-	_ = WriteRuleSet(o.RuleDir, "warp", nil)
-	o.WireGuard = &WireGuardProfile{
-		PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		Addresses:  []string{"172.16.0.2/32"},
-		MTU:        1280,
-		PublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		Endpoint:   "engage.cloudflareclient.com",
-		Port:       2408,
-	}
-	cfg, err := Build(o)
-	if err != nil {
-		t.Fatal(err)
 	}
 	check(t, cfg)
 }
@@ -150,13 +133,10 @@ func TestRejectsEmptyAndUnknown(t *testing.T) {
 	if _, err := Build(Options{Engines: []Engine{{Name: "x", Kind: "bogus"}}}); err == nil {
 		t.Fatal("expected error for unknown kind")
 	}
-	if _, err := Build(Options{Engines: []Engine{{Name: "w", Kind: WireGuard}}}); err == nil {
-		t.Fatal("expected error for wireguard without profile")
-	}
 }
 
 func TestSpoofEngineRoutes(t *testing.T) {
-	b, err := Build(Options{Engines: []Engine{{Name: "tlsspoof", Kind: TLSSpoof, Port: 30001}}, ObserverPort: 30000, RuleDir: "/x", Tun: true, IPv4Only: true})
+	b, err := Build(Options{Engines: []Engine{{Name: "tlsspoof", Kind: TLSSpoof, Port: 30001}}, ObserverPort: 30000, RuleDir: "/x", Tun: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +189,7 @@ func TestQUICRefusedOnlyForListed(t *testing.T) {
 
 func TestIPv6OnlyWhenNetworkHasIt(t *testing.T) {
 	for _, v6 := range []bool{false, true} {
-		b, err := Build(Options{Engines: []Engine{{Name: "tlsrec", Kind: TLSRecord, Port: 30001}}, ObserverPort: 30000, RuleDir: "/x", Tun: true, IPv4Only: true, IPv6: v6})
+		b, err := Build(Options{Engines: []Engine{{Name: "tlsrec", Kind: TLSRecord, Port: 30001}}, ObserverPort: 30000, RuleDir: "/x", Tun: true, IPv6: v6})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,17 +322,6 @@ func TestDoHServerListIsCleaned(t *testing.T) {
 	check(t, cfg)
 }
 
-func TestDoHConfigValidatesWithIPv4Only(t *testing.T) {
-	o := sampleOptions(t)
-	o.IPv6 = true
-	o.IPv4Only = false
-	cfg, err := Build(o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	check(t, cfg)
-}
-
 func TestLocalNamesGoToTheGateway(t *testing.T) {
 	b, err := Build(Options{
 		Engines: []Engine{{Name: "tlsrec", Kind: TLSRecord, Port: 1}}, ObserverPort: 2, RuleDir: t.TempDir(),
@@ -372,6 +341,35 @@ func TestLocalNamesGoToTheGateway(t *testing.T) {
 		b, _ := Build(Options{Engines: []Engine{{Name: "tlsrec", Kind: TLSRecord, Port: 1}}, ObserverPort: 2, RuleDir: t.TempDir(), LocalDNS: gw, LocalSuffixes: []string{"lan"}})
 		if strings.Contains(string(b), `"tag": "local"`) {
 			t.Errorf("gateway %q: local server present", gw)
+		}
+	}
+}
+
+// Only the router knows its own setup page and the name of 192.168.1.5.
+func TestNamesOnlyTheRouterKnows(t *testing.T) {
+	for name, want := range map[string]bool{
+		"nas":                                     true,
+		"tplinkwifi.net":                          true,
+		"www.routerlogin.net":                     true,
+		"router.asus.com":                         true,
+		"5.1.168.192.in-addr.arpa":                true,
+		"9.0.0.10.in-addr.arpa":                   true,
+		"1.0.16.172.in-addr.arpa":                 true,
+		"7.1.254.169.in-addr.arpa":                true,
+		"b._dns-sd._udp.0.1.168.192.in-addr.arpa": true,
+		"1.0.0.0.0.0.d.f.ip6.arpa":                true,
+		"1.0.0.0.0.8.e.f.ip6.arpa":                true,
+		"discord.com":                             false,
+		"www.asus.com":                            false,
+		"1.1.1.1.in-addr.arpa":                    false,
+		"168.192.1.1.in-addr.arpa":                false, // 1.1.192.168
+		"1.0.32.172.in-addr.arpa":                 false,
+		"1.0.0.110.in-addr.arpa":                  false,
+		"1.0.0.0.6.8.e.4.ip6.arpa":                false,
+	} {
+		got := slices.ContainsFunc(localNames, func(re string) bool { return regexp.MustCompile(re).MatchString(name) })
+		if got != want {
+			t.Errorf("%s: local %v, want %v", name, got, want)
 		}
 	}
 }

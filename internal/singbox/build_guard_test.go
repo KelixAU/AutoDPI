@@ -118,13 +118,15 @@ func TestTheBinaryIsBuiltFromThePinnedModules(t *testing.T) {
 // them would look like this build and lack its fixes.
 func TestTheBuildNamesItsPatches(t *testing.T) {
 	bin, _ := ownBuild(t)
-	files, err := filepath.Glob(filepath.Join("..", "..", "tools", "singbox", "patches", "*.patch"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	var want []string
-	for _, f := range files {
-		want = append(want, strings.TrimSuffix(filepath.Base(f), ".patch"))
+	for _, dir := range []string{".", "sing-tun"} { // in the build script's order
+		files, err := filepath.Glob(filepath.Join("..", "..", "tools", "singbox", "patches", dir, "*.patch"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			want = append(want, strings.TrimSuffix(filepath.Base(f), ".patch"))
+		}
 	}
 	out, err := exec.Command(bin, "version").Output()
 	if err != nil {
@@ -142,9 +144,8 @@ func TestTheBuildNamesItsPatches(t *testing.T) {
 }
 
 // The TUN's "mixed" stack needs gVisor in the build. `sing-box check` accepts
-// a TUN configuration without it (only the WireGuard endpoint refuses), so a
-// build that lost the tag would pass the contract for everyone who does not
-// use WARP and fail when the capture starts.
+// a TUN configuration without it, so a build that lost the tag would pass the
+// contract and fail when the capture starts.
 func TestTheBuildHasGVisor(t *testing.T) {
 	bin, _ := ownBuild(t)
 	out, err := exec.Command(bin, "version").Output()

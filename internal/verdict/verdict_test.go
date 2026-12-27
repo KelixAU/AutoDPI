@@ -115,6 +115,16 @@ func TestAllModeReportsEveryEngine(t *testing.T) {
 	}
 }
 
+func TestAllModeAsksEveryEngineOnACleanSite(t *testing.T) {
+	w := newWorld(t, fakenet.Reset)
+	w.censor.Blocked = func(string) bool { return false }
+	v := w.validator(observer.Engine{Name: "split", Addr: w.engine.Addr()})
+	got := v.Check(context.Background(), "example.com", []netip.Addr{w.ip}, true)
+	if got.Kind != Clean || got.Engine != "" || got.Engines["split"] != "ok" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestNetworkChangeDiscardsVerdict(t *testing.T) {
 	w := newWorld(t, fakenet.Reset)
 	v := w.validator(observer.Engine{Name: "split", Addr: w.engine.Addr()})
@@ -232,5 +242,55 @@ func TestFirstEngineThatOpensBothStops(t *testing.T) {
 	}
 	if _, asked := got.Engines["decoy"]; asked {
 		t.Fatal("the second engine was asked although the first opened both")
+	}
+}
+
+// The tunnel opens everything, so "the first engine that opens TLS 1.2 too"
+// would always end at it. Where another engine opens the site with TLS 1.3 that
+// engine keeps the entry and the tunnel is not even asked; it is taken only for
+// a site no other engine opens at all.
+func TestTunnelIsTheLastResort(t *testing.T) {
+	w, split, decoy := certWorld(t)
+	tunnel := decoy // it opens both, as a tunnel does
+	tunnel.Name, tunnel.Tunnel = "warp", true
+	got := w.validator(split, tunnel).Check(context.Background(), "example.com", []netip.Addr{w.ip}, false)
+	if got.Kind != Blocked || got.Engine != "split" {
+		t.Fatalf("got %+v", got)
+	}
+	if _, asked := got.Engines["warp"]; asked {
+		t.Fatal("the tunnel was asked although another engine opens the site")
+	}
+	// In a report of every engine it is shown, and still not chosen.
+	got = w.validator(split, tunnel).Check(context.Background(), "example.com", []netip.Addr{w.ip}, true)
+	if got.Engine != "split" || got.Engines["warp"] != "ok" {
+		t.Fatalf("all: got %+v", got)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := observer.Engine{Name: "dead", Addr: ln.Addr().String()}
+	ln.Close()
+	got = w.validator(dead, tunnel).Check(context.Background(), "example.com", []netip.Addr{w.ip}, false)
+	if got.Kind != Blocked || got.Engine != "warp" {
+		t.Fatalf("no other engine opens it: got %+v", got)
+	}
+}
+
+// First puts the engine a site is on ahead of one that would open it too; it
+// is no more than an order: where that engine fails the others are asked.
+func TestFirstIsAskedFirst(t *testing.T) {
+	w := newWorld(t, fakenet.Reset)
+	split, again := observer.Engine{Name: "split", Addr: w.engine.Addr()}, observer.Engine{Name: "again", Addr: w.engine.Addr()}
+	v := w.validator(split, again)
+	v.First = "again"
+	if got := v.Check(context.Background(), "example.com", []netip.Addr{w.ip}, false); got.Engine != "again" || got.Engines["split"] != "" {
+		t.Fatalf("got %+v", got)
+	}
+	v = w.validator(split, observer.Engine{Name: "again", Addr: "127.0.0.1:1"})
+	v.First = "again"
+	if got := v.Check(context.Background(), "example.com", []netip.Addr{w.ip}, false); got.Engine != "split" {
+		t.Fatalf("got %+v", got)
 	}
 }

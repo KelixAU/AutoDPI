@@ -7,11 +7,11 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Shuushi0/AutoDPI/internal/probe"
 	"github.com/Shuushi0/AutoDPI/internal/socks"
 )
 
@@ -99,7 +99,7 @@ func TestArea1_CensorModesAndSeen(t *testing.T) {
 		ne, isNet := err.(net.Error)
 		switch mode {
 		case Reset:
-			if err == nil || (isNet && ne.Timeout()) || !strings.Contains(err.Error(), "reset") {
+			if err == nil || (isNet && ne.Timeout()) || !probe.IsReset(err) {
 				t.Errorf("Reset mode: %v", err)
 			}
 		case Drop:

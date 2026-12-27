@@ -468,7 +468,7 @@ func RunGuard(argv []string) int {
 
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(5 * time.Second) // the closed pipe says it at once; this is for when it does not
 	defer tick.Stop()
 
 loop:

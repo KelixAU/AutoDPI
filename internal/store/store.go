@@ -35,6 +35,10 @@ type Entry struct {
 	// OK counts the consecutive re-tests where the real path worked without
 	// help. (The JSON name is the one version 1 used, so old files still read.)
 	OK int `json:"clean,omitempty"`
+	// Kept is when an engine ahead of the entry's own last failed the site:
+	// for a day from then the entry's own engine is asked first. Kept in the
+	// file, or every start of the service put the site back on that engine.
+	Kept time.Time `json:"kept,omitzero"`
 }
 
 type Network struct {
@@ -85,10 +89,15 @@ type Store struct {
 	d      data
 	notify chan struct{}
 	mig    Migration
+	aside  string // see SetAside
+	rev    uint64 // changes committed since Open (Rev)
 }
 
 // Migration reports what Open converted, if anything.
 func (s *Store) Migration() Migration { return s.mig }
+
+// SetAside is where Open moved a file it could not read, "" when it could.
+func (s *Store) SetAside() string { return s.aside }
 
 // Open loads path, starting empty when it does not exist. A file that fails to
 // parse is moved aside rather than blocking start-up. A version 1 file is
@@ -104,7 +113,8 @@ func Open(path string) (*Store, error) {
 	}
 	var d data
 	if err := json.Unmarshal(b, &d); err != nil {
-		_ = os.Rename(path, fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix()))
+		s.aside = fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		_ = os.Rename(path, s.aside)
 		return s, nil
 	}
 	if d.Networks == nil {
@@ -118,10 +128,36 @@ func Open(path string) (*Store, error) {
 		if n.Entries == nil {
 			n.Entries = map[string]*Entry{}
 		}
+		// The rule-sets take the entry's own field: one empty or broken
+		// name there and sing-box refuses its whole configuration, at
+		// every start, for as long as the file says so. An entry is the
+		// name it is filed under. One filed under something that is no
+		// name goes by its field, to that name's place if nothing is
+		// there: it never takes the place of an entry that is in order.
+		var stray []string
 		for dom, e := range n.Entries {
-			if e == nil {
-				delete(n.Entries, dom)
+			if h, ok := domain.Normalize(dom); e != nil && ok && h == dom {
+				e.Domain = dom
+				continue
 			}
+			stray = append(stray, dom)
+		}
+		sort.Strings(stray) // the same file always loads the same way
+		for _, dom := range stray {
+			e := n.Entries[dom]
+			delete(n.Entries, dom)
+			if e == nil {
+				continue
+			}
+			h, ok := domain.Normalize(dom)
+			if !ok {
+				h, ok = domain.Normalize(e.Domain)
+			}
+			if _, taken := n.Entries[h]; !ok || taken {
+				continue
+			}
+			e.Domain = h
+			n.Entries[h] = e
 		}
 	}
 	old := d.Version
@@ -209,6 +245,7 @@ func (s *Store) commitLocked(snap data, listChanged bool) error {
 		s.d = snap
 		return err
 	}
+	s.rev++
 	if listChanged {
 		s.bump()
 	}
@@ -382,21 +419,20 @@ func addLocked(n *Network, e Entry) bool {
 }
 
 // coveringLocked returns the entry that decides host: a manual one if any
-// covers it (the user's choice of engine wins), otherwise the broadest.
+// covers it (the user's choice of engine wins), otherwise the broadest. The
+// entries that cover host (domain.Covers) are the names it ends in after a
+// dot, and host itself: looked up broadest first, not by walking the list.
 func coveringLocked(n *Network, host string) *Entry {
 	var best *Entry
-	for d, e := range n.Entries {
-		if !domain.Covers(d, host) {
+	for i := len(host) - 1; i >= -1; i-- {
+		if i >= 0 && host[i] != '.' {
 			continue
 		}
-		switch {
+		switch e := n.Entries[host[i+1:]]; {
+		case e == nil:
+		case e.Source == SourceManual:
+			return e
 		case best == nil:
-			best = e
-		case (e.Source == SourceManual) != (best.Source == SourceManual):
-			if e.Source == SourceManual {
-				best = e
-			}
-		case len(d) < len(best.Domain):
 			best = e
 		}
 	}
@@ -505,12 +541,6 @@ func (s *Store) Edit(key, host string, fn func(e *Entry) (remove bool)) (found, 
 	return true, false, s.commitLocked(snap, e.Engine != engine)
 }
 
-// Update applies fn to the entry for an exact domain and persists the result.
-func (s *Store) Update(key, host string, fn func(*Entry)) error {
-	_, _, err := s.Edit(key, host, func(e *Entry) bool { fn(e); return false })
-	return err
-}
-
 // List returns the network's entries sorted by domain.
 func (s *Store) List(key string) []Entry {
 	s.mu.RLock()
@@ -527,22 +557,23 @@ func (s *Store) List(key string) []Entry {
 	return out
 }
 
-// ByEngine groups the network's domains by engine for rule-set generation;
-// engine names not present in known fall back to def.
-func (s *Store) ByEngine(key string, known []string, def string) map[string][]string {
-	isKnown := map[string]bool{}
-	for _, k := range known {
-		isKnown[k] = true
+// Rev counts the changes made since Open: the same number means the same
+// networks and entries, so a list that was sent need not be sent again.
+func (s *Store) Rev() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rev
+}
+
+// Count is how many entries the network's list has (len of List, without
+// copying it).
+func (s *Store) Count(key string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if n := s.d.Networks[s.aliasLocked(key)]; n != nil {
+		return len(n.Entries)
 	}
-	out := map[string][]string{}
-	for _, e := range s.List(key) {
-		eng := e.Engine
-		if !isKnown[eng] {
-			eng = def
-		}
-		out[eng] = append(out[eng], e.Domain)
-	}
-	return out
+	return 0
 }
 
 type NetworkInfo struct {
@@ -566,15 +597,16 @@ func (s *Store) Networks() []NetworkInfo {
 // PruneEmpty deletes provisional networks (gateway keys, "gw:...") that hold no
 // entries: an attachment whose AS number was never learned (a captive portal, a
 // network without internet) otherwise stays in the state file and in
-// `networks` for good. Stable (asn:) networks are kept even when empty. It
-// reports how many were removed.
+// `networks` for good. So does one that was seen without its router's hardware
+// address (oneRouter), entries or not: nothing leads back to it. Stable (asn:)
+// networks are kept even when empty. It reports how many were removed.
 func (s *Store) PruneEmpty() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.snapshotLocked()
 	n := 0
 	for k, nw := range s.d.Networks {
-		if strings.HasPrefix(k, "gw:") && len(nw.Entries) == 0 {
+		if strings.HasPrefix(k, "gw:") && (len(nw.Entries) == 0 || !oneRouter(k)) {
 			delete(s.d.Networks, k)
 			n++
 		}
@@ -586,6 +618,15 @@ func (s *Store) PruneEmpty() (int, error) {
 		return 0, err
 	}
 	return n, nil
+}
+
+// oneRouter reports whether a gateway key stands for one router. Seen without
+// the router's hardware address ("gw:?...") it is every router at that address:
+// remembered, the next network behind a 192.168.1.1 used this one's list, and
+// wrote what it learned into it, for as long as its AS was not known (minutes
+// at a login page).
+func oneRouter(key string) bool {
+	return strings.HasPrefix(key, "gw:") && !strings.HasPrefix(key, "gw:?")
 }
 
 // Rekey folds network from into to (creating it if needed), used when a
@@ -602,7 +643,7 @@ func (s *Store) Rekey(from, to string) error {
 	if src == nil {
 		// Nothing was kept under from (an alias sent it all to its network
 		// already); still remember where from leads now.
-		if strings.HasPrefix(from, "gw:") && s.d.Networks[to] != nil && s.d.Aliases[from] != to {
+		if oneRouter(from) && s.d.Networks[to] != nil && s.d.Aliases[from] != to {
 			snap := s.snapshotLocked()
 			if s.d.Aliases == nil {
 				s.d.Aliases = map[string]string{}
@@ -634,7 +675,7 @@ func (s *Store) Rekey(from, to string) error {
 	delete(s.d.Networks, from)
 	// Remembered, so the same gateway key uses this network's list from the
 	// first moment after a restart (see data.Aliases).
-	if strings.HasPrefix(from, "gw:") {
+	if oneRouter(from) {
 		if s.d.Aliases == nil {
 			s.d.Aliases = map[string]string{}
 		}

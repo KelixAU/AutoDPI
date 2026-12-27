@@ -92,7 +92,7 @@ func Collect(ctx context.Context) Facts {
 		}
 		f.Policies = append(f.Policies, ps...)
 	}
-	if out, err := exec.CommandContext(ctx, "netstat", "-ano").Output(); err != nil {
+	if out, err := exec.CommandContext(ctx, sysx.SystemExe("netstat.exe"), "-ano").Output(); err != nil {
 		f.Errors = append(f.Errors, "netstat: "+err.Error())
 	} else {
 		f.Listeners = parseNetstat(string(out), sysx.ProcessNames())

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Shuushi0/AutoDPI/internal/config"
+	"github.com/Shuushi0/AutoDPI/internal/ipc"
 	"github.com/Shuushi0/AutoDPI/internal/netid"
 	"github.com/Shuushi0/AutoDPI/internal/paths"
 	"github.com/Shuushi0/AutoDPI/internal/singbox"
@@ -41,6 +42,8 @@ const serviceOrder = `An asterisk (*) denotes that a network service is disabled
 // networksetup. Every knob is guarded so the engage loop may run in its own
 // goroutine.
 type fakeSys struct {
+	addr      string // this computer's address on the physical interface
+	addrErr   error  // why there is none
 	mu        sync.Mutex
 	net       netid.Info
 	iface     string // default route
@@ -56,6 +59,7 @@ type fakeSys struct {
 	dnsCalls  int
 	setErr    error
 	checks    []string // hosts handed to check
+	first     string   // the engine the last check was told to ask first
 	checkFn   func(key, host string) verdict.Verdict
 }
 
@@ -69,7 +73,7 @@ func (f *fakeSys) get() fakeSys {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return fakeSys{net: f.net, iface: f.iface, starts: f.starts, running: f.running, dnsCalls: f.dnsCalls,
-		dns: map[string][]string{"Wi-Fi": f.dns["Wi-Fi"], "USB LAN": f.dns["USB LAN"]}, checks: slices.Clone(f.checks)}
+		dns: map[string][]string{"Wi-Fi": f.dns["Wi-Fi"], "USB LAN": f.dns["USB LAN"]}, first: f.first, checks: slices.Clone(f.checks)}
 }
 
 func (f *fakeSys) networksetup(args ...string) (string, error) {
@@ -79,6 +83,8 @@ func (f *fakeSys) networksetup(args ...string) (string, error) {
 	switch args[0] {
 	case "-listnetworkserviceorder":
 		return serviceOrder, nil
+	case "-getcurrentlocation":
+		return "Automatic\n", nil
 	case "-getdnsservers":
 		if l := f.dns[args[1]]; len(l) > 0 {
 			return strings.Join(l, "\n") + "\n", nil
@@ -125,7 +131,11 @@ func rig(t *testing.T, opt Options) (*Daemon, *fakeSys) {
 		dns: map[string][]string{"Wi-Fi": {"192.168.1.1"}},
 	}
 	if opt.TestPort == 0 && !opt.NoTun {
-		d.dns = &sysdns.Manager{File: p.DNSSaved, Log: quietLog(), Run: f.networksetup, Flush: func() {}}
+		d.dns = &sysdns.Manager{File: p.DNSSaved, Log: quietLog(), Run: f.networksetup, Flush: func() {}, Resolv: func() ([]byte, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return []byte("nameserver " + strings.Join(f.dns["Wi-Fi"], "\nnameserver ") + "\n"), nil
+		}}
 	}
 	d.sys = system{
 		network: func() netid.Info { f.mu.Lock(); defer f.mu.Unlock(); return f.net },
@@ -137,11 +147,13 @@ func rig(t *testing.T, opt Options) (*Daemon, *fakeSys) {
 			}
 			return f.iface, "192.168.1.1", nil
 		},
-		hasIPv6:       func(string) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.v6 },
-		foreignTunnel: func() (string, bool) { f.mu.Lock(); defer f.mu.Unlock(); return f.foreign, f.foreign != "" },
-		conflict:      func() (string, bool) { f.mu.Lock(); defer f.mu.Unlock(); return f.tool, f.tool != "" },
-		tunUp:         func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.tun },
-		healthy:       func(context.Context) error { f.mu.Lock(); defer f.mu.Unlock(); return f.healthErr },
+		hasIPv6:        func(string) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.v6 },
+		foreignTunnel:  func() (string, bool) { f.mu.Lock(); defer f.mu.Unlock(); return f.foreign, f.foreign != "" },
+		conflict:       func() (string, bool) { f.mu.Lock(); defer f.mu.Unlock(); return f.tool, f.tool != "" },
+		tunUp:          func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.tun },
+		bindAddr:       func() (string, error) { f.mu.Lock(); defer f.mu.Unlock(); return f.addr, f.addrErr },
+		healthy:        func(context.Context) error { f.mu.Lock(); defer f.mu.Unlock(); return f.healthErr },
+		captureAnswers: func(context.Context) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.capErr == nil },
 		captureHealthy: func(context.Context) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -153,9 +165,10 @@ func rig(t *testing.T, opt Options) (*Daemon, *fakeSys) {
 			<-ctx.Done()
 			f.set(func(f *fakeSys) { f.running-- })
 		},
-		check: func(_ context.Context, key, host string, _ []netip.Addr, _ bool) verdict.Verdict {
+		check: func(_ context.Context, key, host string, _ []netip.Addr, first string, _ bool) verdict.Verdict {
 			f.mu.Lock()
 			f.checks = append(f.checks, host)
+			f.first = first
 			fn := f.checkFn
 			f.mu.Unlock()
 			if fn == nil {
@@ -547,6 +560,7 @@ func TestConflictingToolKeepsStandby(t *testing.T) {
 	engage(t, d, f)
 
 	f.set(func(f *fakeSys) { f.tool = "zapret (winws)" })
+	d.toolLook = time.Time{} // looked for every toolEvery
 	pass(t, d)
 	wantState(t, d, StateStandby, "zapret", "released")
 	if d.running() || d.dns.Holding() || !slices.Equal(f.get().dns["Wi-Fi"], []string{"192.168.1.1"}) {
@@ -873,6 +887,59 @@ func TestACaptureThatStaysOfflineIsReleased(t *testing.T) {
 	pass(t, d)
 	if !d.running() {
 		t.Fatal("did not engage again once the route was back")
+	}
+}
+
+// Windows' monotonic clock runs on while the machine sleeps, so the two clocks
+// never disagree there: the night counted as a night offline, and the capture
+// was given up at the first pass after it, before the Wi-Fi was back.
+func TestANightAsleepIsNotANightOffline(t *testing.T) {
+	d, f := rig(t, Options{})
+	engage(t, d, f)
+	f.set(func(f *fakeSys) { f.net.Online = false }) // the link went just before
+	pass(t, d)
+	night := 8 * time.Hour
+	for _, at := range []*time.Time{&d.lastPass, &d.passDone, &d.offlineSince, &d.wentOffline} {
+		*at = at.Add(-night)
+	}
+	pass(t, d)
+	if !d.running() {
+		t.Fatal("the capture was given up on waking")
+	}
+}
+
+// The same when the lid closed in the middle of a pass: it began before the
+// night and ended after it, so there was no gap between two passes.
+func TestANightAsleepInTheMiddleOfAPass(t *testing.T) {
+	d, f := rig(t, Options{})
+	engage(t, d, f)
+	f.set(func(f *fakeSys) { f.net.Online = false })
+	pass(t, d)
+	for _, at := range []*time.Time{&d.lastPass, &d.offlineSince, &d.wentOffline} {
+		*at = at.Add(-8 * time.Hour)
+	}
+	pass(t, d)
+	if !d.running() {
+		t.Fatal("the capture was given up on waking")
+	}
+}
+
+// "Resume" is answered before a pass has taken it up; the state must not read
+// "paused" until then.
+func TestResumeIsSeenAtOnce(t *testing.T) {
+	d, _ := rig(t, Options{})
+	if _, err := d.handle(context.Background(), ipc.Request{Cmd: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	pass(t, d)
+	if s := d.state; s != StatePaused {
+		t.Fatalf("state %s after a pause", s)
+	}
+	if _, err := d.handle(context.Background(), ipc.Request{Cmd: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := d.state; s != StateStarting {
+		t.Fatalf("state %s right after resume, want %s", s, StateStarting)
 	}
 }
 

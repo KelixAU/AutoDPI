@@ -48,7 +48,7 @@ func Run(p paths.Set) []Check {
 
 	root := sysx.IsRoot()
 	add(Check{Name: i18n.T("root yetkisi", "root privileges"), OK: root, Info: true,
-		Detail: map[bool]string{true: i18n.T("evet", "yes"), false: i18n.T("hayır (kurulum ve TUN için "+sysx.AdminHint()+" gerekir)", "no (installing and the TUN need "+sysx.AdminHint()+")")}[root]})
+		Detail: map[bool]string{true: i18n.T("evet", "yes"), false: i18n.T("hayır (gerekince parola sorulur)", "no (asked for when needed)")}[root]})
 
 	// The service ignores a settings file it cannot read and runs on the
 	// defaults: here is where the reason can be read.
@@ -76,12 +76,13 @@ func Run(p paths.Set) []Check {
 		}
 		add(Check{Name: i18n.T("yardımcı ikili dosyalar", "helper binaries"), OK: true, Detail: src})
 		if out, err := run(bins.SingBox, "version"); err != nil {
-			add(Check{Name: i18n.T("sing-box çalışıyor", "sing-box runs"), Detail: err.Error()})
+			add(Check{Name: i18n.T("sing-box çalışabiliyor", "sing-box can run"), Detail: err.Error()})
 		} else {
-			add(Check{Name: i18n.T("sing-box çalışıyor", "sing-box runs"), OK: true, Detail: firstLine(out)})
+			add(Check{Name: i18n.T("sing-box çalışabiliyor", "sing-box can run"), OK: true, Detail: firstLine(out)})
 		}
-		out, _ := run(bins.Ciadpi, "--version")
-		add(Check{Name: i18n.T("ciadpi çalışıyor", "ciadpi runs"), OK: out != "", Detail: firstLine(out)})
+		out, err := run(bins.Ciadpi, "--version")
+		// Whether it can: the service starts it only once a site needs it.
+		add(Check{Name: i18n.T("ciadpi çalışabiliyor", "ciadpi can run"), OK: err == nil && out != "", Detail: firstLine(out)})
 	}
 
 	if ifc, found := netx.ForeignTunnel(singbox.TunIP); found {
@@ -108,7 +109,9 @@ func Run(p paths.Set) []Check {
 		add(Check{Name: i18n.T("varsayılan arayüz", "default interface"), OK: true, Detail: ifc.Name})
 	}
 
-	if state := service.Describe(); state == "" {
+	if state := service.Describe(); state == "" && service.Installed() {
+		add(Check{Name: service.Kind(), Info: true, Detail: i18n.T("kurulu, ama kapalı (AutoDPI'da Servisi başlat'a basın)", "installed, but off (press Start the service in AutoDPI)")})
+	} else if state == "" {
 		add(Check{Name: service.Kind(), OK: true, Info: true, Detail: i18n.T("kurulu değil (", "not installed (") + service.InstallHint() + ")"})
 	} else {
 		add(Check{Name: service.Kind(), OK: true, Detail: state})

@@ -69,6 +69,13 @@ function unreachText(e) {
   return [T("Servis çalışmıyor", "The service is not running"), T("Servis kapalı ya da yeniden başlıyor. Durum birkaç saniyede bir yeniden denetlenir.", "The service is off or restarting. The state is checked again every few seconds."), true];
 }
 
+// setText writes a text only when it is another one: a line that is read out
+// when it changes (role=status, role=alert) is not to be read out at every poll.
+function setText(id, text) {
+  const e = $(id);
+  if (e.textContent !== text) e.textContent = text;
+}
+
 function el(tag, text, cls) {
   const e = document.createElement(tag);
   if (text !== undefined && text !== null) e.textContent = text;
@@ -110,6 +117,7 @@ const KINDS = {
   restart: ["k-cw", "orange", T("Yeniden başlatma", "Restart")],
   shutdown: ["k-power", "red", T("Kapatma", "Shutdown")],
   "list-reset": ["k-trash", "orange", T("Liste sıfırlandı", "List reset")],
+  warp: ["k-gear", "purple", "WARP"],
   update: ["k-update", "blue", T("Güncelleme", "Update")],
 };
 const kindOf = (k) => KINDS[k] || ["k-dot", "gray", k];
@@ -147,10 +155,27 @@ function updateNotice(u) {
       : T("Bu bilgisayarda kurulamadı; kurulu sürüm çalışmaya devam ediyor.", "It could not be installed on this computer; the installed version keeps running.") + (instErr ? " " + instErr : "");
     // The button tries the same version once more; "Update" here read as
     // if nothing had been tried.
-    return { title: T(v + " kurulamadı", v + " did not install"), text, acts: ["install", "notes", "skip"], installLabel: T("Yeniden dene", "Try again") };
+    const failed = u.rolled_back ? T(v + " geri alındı", v + " was taken back") : T(v + " kurulamadı", v + " did not install");
+    return { title: failed, text, acts: ["install", "notes", "skip"], installLabel: T("Yeniden dene", "Try again") };
   }
   if (!u.supported) return { title, text: T("Bu kurulum kendini güncelleyemiyor; yeni sürümü elle kurun.", "This install cannot update itself; install the new version by hand."), acts: ["notes"] };
   return { title, text: instErr || T("Kurmak için Güncelle'ye basın; servis birkaç saniyeliğine yeniden başlar.", "Press Update to install it; the service restarts for a few seconds."), acts: ["install", "notes", "skip"] };
+}
+
+// drawActs puts the notice's buttons in box, anew only when they are others:
+// built again at every poll they took the keyboard focus with them, and a press
+// that a poll fell into (the button of the mouse down gone at the mouse up) was
+// no press at all.
+function drawActs(box, n, cls, act) {
+  const want = JSON.stringify([n.acts, n.installLabel]);
+  if (box.dataset.acts === want) return;
+  box.dataset.acts = want;
+  box.replaceChildren(...n.acts.map((a, i) => {
+    const b = el("button", (a === "install" && n.installLabel) || UPDATE_LABELS[a], cls + (i ? "" : " primary"));
+    b.type = "button";
+    b.onclick = () => act(a);
+    return b;
+  }));
 }
 
 const UPDATE_LABELS = { install: T("Güncelle", "Update"), notes: T("Notlar", "Notes"), skip: T("Bu sürümü atla", "Skip this version") };
@@ -186,3 +211,50 @@ function setupCoins() {
     };
   }
 }
+
+/* ---------- site names behind dots ---------- */
+
+// With the "hide" look on, the names of sites are dots in the events and the
+// list, for a screen others can see. A click on a row shows its own; out of
+// sight, the page forgets which were shown.
+const NAMES = /(?:[\p{L}\p{N}_-]+\.)+\p{L}[\p{L}\p{N}-]+/gu;
+const DOTS = "••••••";
+const veil = (text) => String(text || "").replace(NAMES, DOTS);
+// Versions, networks and what went wrong with an update name no site.
+const namesSites = (j) => j.kind !== "update" && j.kind !== "network" && veil(j.subject + " " + j.detail) !== j.subject + " " + j.detail;
+const sites = { hide: false, shown: new Set(), redraw: () => {} };
+const veiled = (key) => sites.hide && !sites.shown.has(key);
+const eventKey = (j) => j.time + " " + j.kind + " " + j.subject;
+function setHide(on) {
+  if (on === undefined) return;
+  for (const b of document.querySelectorAll("[data-hide]")) {
+    b.hidden = false;
+    b.setAttribute("aria-pressed", String(!!on));
+    b.title = on ? T("Site adlarını göster", "Show the site names") : T("Site adlarını gizle", "Hide the site names");
+    b.setAttribute("aria-label", b.title);
+    b.querySelector("use").setAttribute("href", on ? "#i-eye-slash" : "#i-eye");
+  }
+  if (sites.hide === !!on) return;
+  sites.hide = !!on;
+  sites.shown.clear();
+  sites.redraw();
+}
+// peek makes node, which stands for key, show or hide its name again.
+function peek(node, key) {
+  if (!sites.hide) return;
+  const flip = () => { if (!sites.shown.delete(key)) sites.shown.add(key); sites.redraw(); };
+  node.classList.add("peek");
+  node.title = veiled(key) ? T("Adı görmek için tıklayın", "Click to see the name") : T("Gizlemek için tıklayın", "Click to hide it");
+  node.tabIndex = 0;
+  node.setAttribute("role", "button");
+  node.onclick = flip;
+  node.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); flip(); } };
+}
+for (const b of document.querySelectorAll("[data-hide]")) {
+  b.onclick = async () => {
+    try { setHide((await api("POST", "/api/look", { name: "hide", on: !sites.hide })).hide); } catch (e) { msg(e.message, true); }
+  };
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && sites.shown.size) { sites.shown.clear(); sites.redraw(); }
+});

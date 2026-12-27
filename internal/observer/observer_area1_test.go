@@ -400,6 +400,77 @@ func TestArea1_SlowClientHello(t *testing.T) {
 	}
 }
 
+// A client that pauses inside its ClientHello for longer than HelloWait is
+// still there: it is relayed, not closed on.
+func TestClientPausingInsideItsHelloIsRelayed(t *testing.T) {
+	hello := captureHello(&tls.Config{ServerName: "pause.test", InsecureSkipVerify: true})
+	srv := rawServer(t, func(c net.Conn) {
+		if _, err := io.ReadFull(c, make([]byte, len(hello))); err != nil {
+			return
+		}
+		c.Write(rec(0x16, []byte{2, 0, 0, 0}))
+		io.Copy(io.Discard, c)
+	})
+	_, addr, _ := obsFor(t, srv, func(o *Options) { o.HelloWait = 300 * time.Millisecond })
+	c := socksConn(t, addr, srv)
+	defer c.Close()
+	c.Write(hello[:40])
+	time.Sleep(500 * time.Millisecond)
+	c.Write(hello[40:])
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, 9)); err != nil {
+		t.Fatalf("no reply for a client that paused inside its ClientHello: %v", err)
+	}
+}
+
+// A client that connects and sends its ClientHello only after HelloWait (a
+// connection opened ahead of use) is observed all the same: the name is
+// blocked on the real path, and only an engine opens it.
+func TestLateHelloIsStillObserved(t *testing.T) {
+	r, censor := newRig(t, fakenet.Reset, func(o *Options) { o.HelloWait = 200 * time.Millisecond })
+	c := socksConn(t, r.addr, censor.Addr())
+	defer c.Close()
+	time.Sleep(500 * time.Millisecond)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	tc := tls.Client(c, &tls.Config{ServerName: "blocked.test", InsecureSkipVerify: true})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("a ClientHello sent after the wait went out on the real path: %v", err)
+	}
+	io.WriteString(tc, "GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+	if body, _ := io.ReadAll(tc); !strings.HasSuffix(string(body), "hello") {
+		t.Fatalf("body %q", body)
+	}
+	if e := r.event(); e.Outcome != Fallback || e.SNI != "blocked.test" {
+		t.Fatalf("event %+v, want the flow reported as opened by an engine", e)
+	}
+}
+
+// A server that speaks first to a silent client is still heard, and what the
+// client says afterwards still reaches it.
+func TestSilentClientStillHearsAServerThatSpeaksFirst(t *testing.T) {
+	srv := rawServer(t, func(c net.Conn) {
+		time.Sleep(600 * time.Millisecond) // after the observer gave up waiting for the client
+		c.Write([]byte("220 ready\r\n"))
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(c, b); err == nil {
+			c.Write(append([]byte("got "), b...))
+		}
+	})
+	_, addr, _ := obsFor(t, srv, func(o *Options) { o.HelloWait = 200 * time.Millisecond })
+	c := socksConn(t, addr, srv)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	b := make([]byte, 11)
+	if _, err := io.ReadFull(c, b); err != nil || string(b) != "220 ready\r\n" {
+		t.Fatalf("banner %q, %v", b, err)
+	}
+	c.Write([]byte("EHLO"))
+	b = make([]byte, 8)
+	if _, err := io.ReadFull(c, b); err != nil || string(b) != "got EHLO" {
+		t.Fatalf("answer %q, %v", b, err)
+	}
+}
+
 // SOCKS handshake dribbled: Accept has a 10 s overall limit; just check a
 // dribbled-but-valid handshake works and a stalled one is cut.
 func TestArea1_SocksStallCut(t *testing.T) {
@@ -579,7 +650,7 @@ func TestArea1_CloseUnderLoad(t *testing.T) {
 	o, addr, _ := obsFor(t, srv, func(o *Options) {
 		o.FirstByte = 10 * time.Second
 		o.Engines = func() []Engine {
-			return []Engine{{"a", eng.Addr()}, {"b", eng.Addr()}}
+			return []Engine{{Name: "a", Addr: eng.Addr()}, {Name: "b", Addr: eng.Addr()}}
 		}
 		eng.Rewrite = map[string]string{}
 	})

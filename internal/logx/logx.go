@@ -29,7 +29,7 @@ func Open(path string, max int64) (*Rotating, error) {
 }
 
 func (r *Rotating) open() error {
-	f, err := os.OpenFile(r.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o640)
+	f, err := openAppend(r.path)
 	if err != nil {
 		return err
 	}

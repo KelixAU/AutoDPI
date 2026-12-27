@@ -171,7 +171,7 @@ scripts/build-windows.sh
 for exe in bin/sing-box.exe dist/autodpi.exe dist/autodpi-tray.exe; do
     go version -m "$exe" | grep -q 'GOAMD64=v1$' || { echo "$exe was not built with GOAMD64=v1" >&2; exit 1; }
 done
-same() { go version -m "$1" | awk '$1 == "mod" || $1 == "dep" { print $2, $3 }' | grep -Ev 'netx-go|wintun|go-ole|mousetrap' | sort; }
+same() { go version -m "$1" | awk '$1 == "mod" || $1 == "dep" { print $2, $3 }' | grep -Ev 'netx-go|wintun|go-ole|fsnotify' | sort; }
 if ! diff <(same bin/sing-box) <(same bin/sing-box.exe) >/dev/null; then
     diff <(same bin/sing-box) <(same bin/sing-box.exe) >&2 || true
     echo "sing-box.exe is not built from the same modules as the macOS sing-box" >&2; exit 1

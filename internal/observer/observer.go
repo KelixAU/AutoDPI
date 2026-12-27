@@ -1,11 +1,14 @@
-// Package observer is the local SOCKS5 endpoint sing-box hands unlisted
-// TCP/443 flows to. It reads the client's TLS ClientHello, tries the real path
-// first and, when the server never answers (reset, drop, injected junk),
-// replays the very same ClientHello through the bypass engines so even the
-// first connection opens. What it saw is reported as Events.
+// Package observer is the local SOCKS5 endpoint sing-box hands TCP/443 flows
+// to. It reads the client's TLS ClientHello, tries the real path first and,
+// when the server never answers (reset, drop, injected junk), replays the very
+// same ClientHello through the bypass engines so even the first connection
+// opens. A flow to a listed name starts at the engine it is listed for
+// instead, and goes on to the others when that one does not open it. What it
+// saw is reported as Events.
 package observer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +17,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +34,51 @@ import (
 type Engine struct {
 	Name string
 	Addr string
+	// Decoy says the engine sends a ClientHello for another name ahead of the
+	// client's, for the DPI to read and the server to drop (tls_spoof). Where
+	// the server takes it instead, what comes back answers the decoy and the
+	// client's handshake fails: such an answer is a failed attempt (decoyTaken).
+	Decoy bool
+	// Tunnel says the engine does not get past the DPI but goes around it,
+	// through somebody else's network (WARP). It opens everything, so the
+	// verdict takes it only for a site no other engine opens at all.
+	Tunnel bool
+	// Wake, when set, has an engine that does not run while nothing uses it
+	// start, and returns the address it then listens on (see At).
+	Wake func(ctx context.Context) string
+	// Resting says the engine does not run now and takes seconds to start: it
+	// is not started beside attempts that may still open the site (see
+	// restingAfter).
+	Resting bool
+	// For, when set, says whether the engine is tried for a server name that
+	// is not listed for it.
+	For func(name string) bool
+}
+
+// ErrNotStarted is an attempt whose engine had to be started and was not.
+var ErrNotStarted = errors.New("the engine could not be started")
+
+// restingAfter is how long the other attempts have before a resting engine is
+// started beside them.
+const restingAfter = 4 * time.Second
+
+// tryFor returns the engines to try for the server name.
+func tryFor(engines []Engine, name string) []Engine {
+	out := make([]Engine, 0, len(engines))
+	for _, e := range engines {
+		if e.For == nil || e.For(name) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// At returns the engine's address, with the engine running.
+func (e Engine) At(ctx context.Context) string {
+	if e.Wake == nil {
+		return e.Addr
+	}
+	return e.Wake(ctx)
 }
 
 type Outcome string
@@ -56,9 +105,11 @@ type Event struct {
 	Time    time.Time
 	SNI     string
 	Dest    string // ip:port the client asked for
-	Asked   string // destination host exactly as the SOCKS client sent it
 	Outcome Outcome
 	Engine  string // winning engine when Outcome is Fallback
+	// Listed is the engine the name is listed for, when it is (Options.Listed).
+	// Such a flow is an Event only when another engine had to open it.
+	Listed string
 	// Blocked says the direct attempt was reset or answered with something
 	// that is not TLS, which is what a DPI does. A Fallback without it is an
 	// engine that won while the direct attempt was merely slow (the hedge) or
@@ -85,7 +136,7 @@ type Options struct {
 	Ports          []int
 	HelloWait      time.Duration // how long to wait for the client's first flight
 	ConnectTimeout time.Duration
-	FirstByte      time.Duration // per attempt, time to the first server byte
+	FirstByte      time.Duration // per attempt, time to the first server byte (see path.patient)
 	Hedge          time.Duration // start the next engine alongside a slow attempt
 	// EscalateOnSilence opens the whole ladder without DPI evidence: each hedge
 	// tick starts the next engine (config escalate_on_silence).
@@ -98,6 +149,14 @@ type Options struct {
 	// and the flow's Event reports it, which is how the daemon learns the name
 	// is no longer open. A nil Mode means Full for everything.
 	Mode func(sni string) Mode
+	// Listed returns the engine a server name (lower-case SNI) is listed for,
+	// "" for a name that is not listed. That engine takes the place of the
+	// direct attempt and the others follow it, at once when it fails and after
+	// twice Hedge when it is slow (it is more likely slow than broken). A flow
+	// it opens is no Event; one another engine had to open is a Fallback Event
+	// naming both, so that the entry gets another look. A nil Listed, or an
+	// engine that is not among Engines, means not listed.
+	Listed func(sni string) string
 	// DeadTTL is how long a destination (SNI plus ip:port) that no path could
 	// open is remembered: the direct attempt and an engine that did reach the
 	// server all failed, and not just by running out of time. Such a destination
@@ -110,7 +169,8 @@ type Options struct {
 	// MaxRacing caps concurrent flows per destination that have escalated to the
 	// engines. A flow that loops back into the observer (an engine's own traffic
 	// recaptured by the TUN) would otherwise multiply without bound. Flows the
-	// direct attempt serves never count.
+	// direct attempt serves never count, and neither does a listed name's first
+	// attempt through its engine: without it the flow has no path at all.
 	MaxRacing int
 	Log       *slog.Logger
 
@@ -124,6 +184,9 @@ type Options struct {
 // events, they carry nothing worth showing.
 type Stats struct {
 	Conns, Direct, Fallback, Passthrough int64
+	// Listed counts the flows to listed names that the engine they are listed
+	// for opened. Those another engine had to open are in Fallback.
+	Listed int64
 }
 
 type Observer struct {
@@ -136,7 +199,11 @@ type Observer struct {
 	ln     net.Listener
 	racing map[string]int
 	capped atomic.Int64
-	dead   *hoststate.Dead // nil when DeadTTL < 0
+	// sent counts the attempts that have sent a ClientHello and wait for the
+	// server (see cameBack).
+	sent     map[sentHello]int
+	returned atomic.Int64
+	dead     *hoststate.Dead // nil when DeadTTL < 0
 	// deadGen counts ForgetDead calls: a flow that began under an earlier one
 	// failed on another network and must not be remembered. Changed under mu.
 	deadGen atomic.Uint64
@@ -145,7 +212,7 @@ type Observer struct {
 	evq       chan Event
 	evDropped atomic.Int64
 
-	total, direct, fallback, pass atomic.Int64
+	total, direct, fallback, pass, listed atomic.Int64
 }
 
 func New(o Options) *Observer {
@@ -180,7 +247,7 @@ func New(o Options) *Observer {
 		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ob := &Observer{opt: o, ctx: ctx, cancel: cancel, conns: map[net.Conn]struct{}{}, racing: map[string]int{}}
+	ob := &Observer{opt: o, ctx: ctx, cancel: cancel, conns: map[net.Conn]struct{}{}, racing: map[string]int{}, sent: map[sentHello]int{}}
 	if o.DeadTTL > 0 {
 		ob.dead = hoststate.NewDead(o.DeadTTL, 1024)
 	}
@@ -225,7 +292,7 @@ func (o *Observer) DeadLen() int {
 func (o *Observer) Stats() Stats {
 	return Stats{
 		Conns: o.total.Load(), Direct: o.direct.Load(), Fallback: o.fallback.Load(),
-		Passthrough: o.pass.Load(),
+		Passthrough: o.pass.Load(), Listed: o.listed.Load(),
 	}
 }
 
@@ -353,6 +420,7 @@ func (o *Observer) handle(raw net.Conn) {
 	defer o.untrack(raw)
 	defer raw.Close()
 	o.total.Add(1)
+	keepSmall(raw)
 
 	c, req, err := socks.Accept(raw)
 	if err != nil {
@@ -398,20 +466,131 @@ func (o *Observer) handle(raw net.Conn) {
 		// that half-closed without sending still wants the server's answer:
 		// just relay. Any other error means the client is already gone.
 		var ne net.Error
-		if errors.Is(err, io.EOF) || (errors.As(err, &ne) && ne.Timeout()) {
+		switch {
+		case errors.Is(err, io.EOF):
 			o.passthrough(c, dest, nil)
+		case errors.As(err, &ne) && ne.Timeout():
+			o.late(c, dest, ip, req.Port)
 		}
 		return
 	}
 	if err != nil && isTLS {
-		return // client died mid-ClientHello
+		// The client stopped inside its ClientHello. One that is gone gets
+		// nothing. One that only paused (longer than HelloWait between two
+		// writes) is relayed as it is, like the silent client above: closing
+		// on it broke a connection that opens without us.
+		if isTimeout(err) {
+			o.passthrough(c, dest, first)
+		}
+		return
 	}
 	if !isTLS {
 		o.passthrough(c, dest, first)
 		return
 	}
 	name, _ := sni.Parse(first)
-	o.observe(c, dest, req.Host, ip, req.Port, name, first)
+	o.observe(c, dest, ip, req.Port, name, first)
+}
+
+// late serves a client that said nothing for HelloWait. The server is dialled
+// and whoever speaks first decides: the server, and the flow is relayed
+// unobserved; the client, and it is read as a first flight after all. A
+// browser that opens connections ahead of use sends its ClientHello seconds
+// later: relayed blindly, a blocked site's was cut with no engine tried.
+func (o *Observer) late(c net.Conn, dest string, ip netip.Addr, port int) {
+	ctx, cancel := context.WithTimeout(o.ctx, o.opt.ConnectTimeout)
+	up, err := o.opt.Dial(ctx, "tcp", dest)
+	cancel()
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	stop := context.AfterFunc(o.ctx, func() {
+		c.Close()
+		up.Close()
+	})
+	defer stop()
+
+	type said struct {
+		n   int
+		err error
+	}
+	var one [1]byte
+	bp := bufPool.Get().(*[]byte)
+	client, server := make(chan said, 1), make(chan said, 1)
+	go func() { n, err := c.Read(one[:]); client <- said{n, err} }()
+	go func() { n, err := up.Read(*bp); server <- said{n, err} }()
+	// The other read is woken by a deadline in the past and waited for, so
+	// that nothing reads either connection beside what follows.
+	var cl, sv said
+	select {
+	case cl = <-client:
+		_ = up.SetReadDeadline(time.Now())
+		sv = <-server
+	case sv = <-server:
+		_ = c.SetReadDeadline(time.Now())
+		cl = <-client
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	_ = up.SetReadDeadline(time.Time{})
+	// A read that ended with an error other than its end or the wake-up above:
+	// that side is gone.
+	gone := func(r said) bool { return r.n == 0 && r.err != nil && !errors.Is(r.err, io.EOF) && !isTimeout(r.err) }
+	if gone(cl) || gone(sv) {
+		bufPool.Put(bp)
+		return
+	}
+	if cl.n > 0 && sv.n == 0 && isTimeout(sv.err) {
+		// The client spoke first, into a server still silent.
+		bufPool.Put(bp)
+		first, isTLS, err := sni.ReadFirstFlight(&prefixed{Conn: c, pre: one[:1]}, o.opt.HelloWait)
+		if err == nil && isTLS {
+			up.Close()
+			name, _ := sni.Parse(first)
+			o.observe(c, dest, ip, port, name, first)
+			return
+		}
+		if err != nil && !isTimeout(err) {
+			return // the client is gone
+		}
+		// Not a ClientHello, or one it paused inside: to the server as it is.
+		o.pass.Add(1)
+		if _, err := up.Write(first); err != nil {
+			return
+		}
+		o.relay(c, up)
+		return
+	}
+	// The server spoke first (or both at once): unobserved, as before.
+	o.pass.Add(1)
+	if sv.n > 0 {
+		_, err = c.Write((*bp)[:sv.n])
+	}
+	bufPool.Put(bp)
+	if err != nil {
+		return
+	}
+	if cl.n > 0 {
+		if _, err := up.Write(one[:1]); err != nil {
+			return
+		}
+	}
+	o.relay(c, up)
+}
+
+// prefixed is a connection read from after bytes that were already taken off it.
+type prefixed struct {
+	net.Conn
+	pre []byte
+}
+
+func (p *prefixed) Read(b []byte) (int, error) {
+	if len(p.pre) > 0 {
+		n := copy(b, p.pre)
+		p.pre = p.pre[n:]
+		return n, nil
+	}
+	return p.Conn.Read(b)
 }
 
 func (o *Observer) passthrough(c net.Conn, dest string, first []byte) {
@@ -444,6 +623,32 @@ type attempt struct {
 	connected bool
 }
 
+// path is one way to the server: the real one, or through an engine.
+type path struct {
+	name    string
+	dial    func(context.Context) (net.Conn, error)
+	decoy   bool // Engine.Decoy
+	patient bool // twice the time: another path starts beside it
+}
+
+func (o *Observer) directPath(dest string) path {
+	return path{name: "direct", dial: func(ctx context.Context) (net.Conn, error) { return o.opt.Dial(ctx, "tcp", dest) }}
+}
+
+func enginePath(e Engine, ip netip.Addr, port int) path {
+	return path{name: e.Name, decoy: e.Decoy, dial: func(ctx context.Context) (net.Conn, error) {
+		at := e.At(ctx)
+		if at == "" {
+			return nil, ErrNotStarted
+		}
+		c, err := socks.Dial(ctx, nil, at, ip.String(), port)
+		if err == nil {
+			keepSmall(c)
+		}
+		return c, err
+	}}
+}
+
 // release returns the read buffer to the pool; first is invalid afterwards.
 func (a *attempt) release() {
 	if a.buf != nil {
@@ -473,18 +678,61 @@ func (o *Observer) leave(dest string) {
 	o.mu.Unlock()
 }
 
-// light is the open-name path: dial direct, send the ClientHello, relay. It
-// reports whether the flow is finished; otherwise the direct attempt failed
-// and its result is returned for the full path to build on.
-func (o *Observer) light(c net.Conn, dest string, hello []byte, opened func()) (done bool, failed *outcome) {
-	a := o.try(o.ctx, "direct", func(ctx context.Context) (net.Conn, error) { return o.opt.Dial(ctx, "tcp", dest) }, hello)
+// sentHello is a ClientHello, by its random value, and where it was sent.
+type sentHello struct {
+	random [32]byte
+	dest   string
+}
+
+// sending notes that an attempt with this ClientHello begins (n 1) or ends (-1).
+func (o *Observer) sending(id sentHello, n int) {
+	o.mu.Lock()
+	if o.sent[id] += n; o.sent[id] <= 0 {
+		delete(o.sent, id)
+	}
+	o.mu.Unlock()
+}
+
+// cameBack reports whether hello is one that an attempt of ours has sent and is
+// waiting on: the connection of an engine that went into the TUN instead of out
+// to the server. Carried on, it would go to the same engine and come back again,
+// without end. Nothing else sends one server the same ClientHello twice at the
+// same time: its random value is new for every connection. (A scanner sends
+// many servers the same one.)
+func (o *Observer) cameBack(hello []byte, dest string) bool {
+	random, ok := sni.Random(hello)
+	if !ok {
+		return false
+	}
+	o.mu.Lock()
+	back := o.sent[sentHello{random, dest}] > 0
+	o.mu.Unlock()
+	if !back {
+		return false
+	}
+	if n := o.returned.Add(1); n == 1 || n%100 == 0 {
+		o.opt.Log.Warn("routing loop: a connection of our own came back through the capture and was closed", "dest", dest, "times", n)
+	}
+	return true
+}
+
+// light is the one-attempt path: dial lead (the real path of an open name, or
+// the only path left to a destination nothing opened lately), send the
+// ClientHello, relay. It reports whether the flow is finished; otherwise the
+// attempt failed and its result is returned for the full path to build on.
+func (o *Observer) light(c net.Conn, dest string, lead path, hello []byte, opened func()) (done bool, failed *outcome) {
+	a := o.try(o.ctx, dest, lead, hello)
 	if a.err != nil {
 		if o.ctx.Err() != nil {
 			return true, nil
 		}
-		return false, &outcome{name: "direct", err: a.err, took: a.took, connected: a.connected}
+		return false, &outcome{name: lead.name, err: a.err, took: a.took, connected: a.connected}
 	}
-	o.direct.Add(1)
+	if lead.name == "direct" {
+		o.direct.Add(1)
+	} else {
+		o.listed.Add(1)
+	}
 	if opened != nil {
 		opened()
 	}
@@ -547,71 +795,106 @@ func blockEvidence(err error) bool {
 	return strings.Contains(msg, "connection reset") || strings.Contains(msg, "forcibly closed")
 }
 
-func (o *Observer) observe(c net.Conn, dest, asked string, ip netip.Addr, port int, name string, hello []byte) {
+func (o *Observer) observe(c net.Conn, dest string, ip netip.Addr, port int, name string, hello []byte) {
+	if o.cameBack(hello, dest) {
+		return
+	}
 	t0 := time.Now()
 	gen := o.deadGen.Load()
 	key := hoststate.DeadKey{Host: name, Dest: dest}
+	// The first attempt: the real path, or for a listed name its engine, with
+	// the rest of the ladder behind it.
+	lead, listed := o.directPath(dest), ""
+	var rest []Engine
+	if name != "" && o.opt.Listed != nil {
+		if want := o.opt.Listed(name); want != "" {
+			all := o.opt.Engines()
+			for i, e := range all {
+				if e.Name == want {
+					lead, listed = enginePath(e, ip, port), want
+					rest = tryFor(append(append(make([]Engine, 0, len(all)-1), all[:i]...), all[i+1:]...), name)
+					break
+				}
+			}
+		}
+	}
 	if o.dead != nil && o.dead.Has(key) {
-		// No path opened this destination lately: one direct attempt, nothing
-		// else. If it works the server recovered and the entry goes.
-		if _, failed := o.light(c, dest, hello, func() { o.dead.Forget(key) }); failed != nil {
-			o.unopened(Event{Time: t0, SNI: name, Dest: dest, Asked: asked, Remembered: true,
-				Blocked: directEvidence(failed.err), Results: map[string]string{"direct": failed.String()}, Took: time.Since(t0)})
+		// No path opened this destination lately: one attempt, nothing else. If
+		// it works the server recovered and the entry goes.
+		if _, failed := o.light(c, dest, lead, hello, func() { o.dead.Forget(key) }); failed != nil {
+			if listed != "" {
+				// The real path says whether the server is back. An engine may
+				// only be the wrong one for where the machine is now: the next
+				// flow tries them all again.
+				o.dead.Forget(key)
+			}
+			o.unopened(Event{Time: t0, SNI: name, Dest: dest, Listed: listed, Remembered: true,
+				Blocked: listed == "" && directEvidence(failed.err), Results: map[string]string{lead.name: failed.String()}, Took: time.Since(t0)})
 		}
 		return
 	}
 	var directFailed *outcome
-	if name != "" && o.opt.Mode != nil && o.opt.Mode(name) == Light {
+	if listed == "" && name != "" && o.opt.Mode != nil && o.opt.Mode(name) == Light {
 		var done bool
-		if done, directFailed = o.light(c, dest, hello, nil); done {
+		if done, directFailed = o.light(c, dest, lead, hello, nil); done {
 			return
 		}
 	}
-	win, results, rejected, blocked := o.race(dest, ip, port, hello, directFailed)
+	win, results, rejected, blocked := o.race(dest, ip, port, name, hello, lead, directFailed, listed != "", rest)
 	if win == nil {
 		if rejected && o.dead != nil && o.ctx.Err() == nil {
 			o.rememberDead(key, gen)
 		}
-		o.unopened(Event{Time: t0, SNI: name, Dest: dest, Asked: asked, Blocked: blocked, Results: results, Took: time.Since(t0)})
+		o.unopened(Event{Time: t0, SNI: name, Dest: dest, Listed: listed, Blocked: blocked, Results: results, Took: time.Since(t0)})
 		// Nothing delivered: no event, no count. The one exception is a name that
 		// was in light mode, whose owner has to learn it is not open any more.
 		if directFailed != nil {
-			o.emit(Event{Time: t0, SNI: name, Dest: dest, Asked: asked, Outcome: Failed, Took: time.Since(t0)})
+			o.emit(Event{Time: t0, SNI: name, Dest: dest, Outcome: Failed, Took: time.Since(t0)})
 		}
 		return
 	}
 
-	ev := Event{Time: t0, SNI: name, Dest: dest, Asked: asked, Results: results, Took: time.Since(t0), Blocked: blocked}
-	if win.name == "direct" {
+	ev := Event{Time: t0, SNI: name, Dest: dest, Listed: listed, Results: results, Took: time.Since(t0), Blocked: blocked}
+	switch {
+	case listed == "" && win.name == "direct":
 		ev.Outcome = Direct
 		o.direct.Add(1)
-	} else {
+	case listed != "" && win.name == listed:
+		o.listed.Add(1) // the list is right: nothing to tell
+	default:
 		ev.Outcome, ev.Engine = Fallback, win.name
 		o.fallback.Add(1)
 	}
-	if o.opt.Log.Enabled(o.ctx, slog.LevelDebug) {
-		o.opt.Log.Debug("observed", "sni", name, "dest", dest, "outcome", ev.Outcome, "engine", ev.Engine, "results", results)
-	}
-	o.emit(ev)
 	defer win.conn.Close()
+	// The client's first byte goes before the report: emit can wake the
+	// consumer's goroutine, which the flow need not wait for.
 	_, werr := c.Write(win.first)
 	win.release()
+	if o.opt.Log.Enabled(o.ctx, slog.LevelDebug) {
+		o.opt.Log.Debug("observed", "sni", name, "dest", dest, "outcome", ev.Outcome, "engine", ev.Engine, "listed", listed, "results", results)
+	}
+	if ev.Outcome != "" {
+		o.emit(ev)
+	}
 	if werr != nil {
 		return
 	}
 	o.relay(c, win.conn)
 }
 
-// race starts the direct attempt, then escalates through the engines: at once
-// when an attempt fails, or after Hedge when one is merely slow. The first
-// attempt that yields server bytes wins and the rest are torn down. A non-nil
-// directFailed means the direct attempt was already made (an open name that
-// stopped working): it counts as is and the engines start at once.
+// race starts the lead attempt (the real path, or a listed name's engine),
+// then escalates through the engines: at once when an attempt fails, or after
+// Hedge when one is merely slow. The first attempt that yields server bytes
+// wins and the rest are torn down; only an engine's fatal alert waits for a
+// better answer (see alert below). A non-nil leadFailed is a lead attempt
+// already made (an open name that stopped working). listed says the lead is
+// an engine and rest holds the others.
 //
-// Only DPI evidence (a reset or an injected reply, on any attempt) opens the
-// whole ladder. Without it the flow gets one engine: a stalled link or server
-// times out on every path, and trying every engine against it only multiplies
-// the wait and the traffic.
+// Only DPI evidence (a reset, an injected reply) or a decoy the server took
+// opens the whole ladder; without it the flow gets one engine behind its lead,
+// because a stalled line times out on every path. For a listed name any
+// failure that is not silence opens it: a reset upstream of sing-box's engine
+// inbound arrives here as a plain close.
 //
 // When nothing delivered, the report holds only the failures. rejected says the
 // server itself turned the flow away: every engine of the ladder opened the
@@ -623,7 +906,7 @@ func (o *Observer) observe(c net.Conn, dest, asked string, ip netip.Addr, port i
 //
 // The first escalation takes one of the destination's racing slots (held until
 // the race ends); with none free the flow goes on without engines.
-func (o *Observer) race(dest string, ip netip.Addr, port int, hello []byte, directFailed *outcome) (win *attempt, report map[string]string, rejected, blocked bool) {
+func (o *Observer) race(dest string, ip netip.Addr, port int, name string, hello []byte, lead path, leadFailed *outcome, listed bool, rest []Engine) (win *attempt, report map[string]string, rejected, blocked bool) {
 	ctx, cancel := context.WithCancel(o.ctx)
 	defer cancel()
 
@@ -632,24 +915,46 @@ func (o *Observer) race(dest string, ip netip.Addr, port int, hello []byte, dire
 	// Room for the direct attempt and every engine of any ladder (five at most).
 	results := make(chan *attempt, 8)
 	launched, received, next := 0, 0, 0
-	var engines []Engine
-	fetched, slot, capped := false, false, false
+	began := time.Now()
+	// The first fatal alert an engine brought back waits here while another
+	// path may do better. Some servers take no ClientHello that is split, as
+	// engines do it: their answer to the client's own may still be to come, and
+	// where the name is blocked another engine may get through. It is passed on
+	// when no path did better.
+	var alert *attempt
+	drop := func(a *attempt) {
+		if a != nil && a.conn != nil {
+			a.conn.Close()
+			a.release()
+		}
+	}
+	engines, fetched := rest, listed
+	slot, capped := false, false
 	defer func() {
 		if slot {
 			o.leave(dest)
 		}
 	}()
 
-	start := func(name string, dial func(context.Context) (net.Conn, error)) {
+	start := func(p path) {
 		launched++
-		go func() { results <- o.try(ctx, name, dial, hello) }()
+		go func() { results <- o.try(ctx, dest, p, hello) }()
 	}
 	escalate := func() {
 		if !fetched {
-			engines, fetched = o.opt.Engines(), true
+			engines, fetched = tryFor(o.opt.Engines(), name), true
 		}
-		if next >= len(engines) || launched >= cap(results) || capped || (next >= 1 && !evidence && !o.opt.EscalateOnSilence) {
+		if next >= len(engines) || launched >= cap(results) || capped {
 			return
+		}
+		// An alert says that the line is not stalled, not that the name is
+		// blocked: worth the next engine, but not somebody else's tunnel.
+		answered := alert != nil && !engines[next].Tunnel
+		if next >= 1 && !evidence && !answered && !o.opt.EscalateOnSilence {
+			return
+		}
+		if engines[next].Resting && launched > received && time.Since(began) < restingAfter {
+			return // the hedge comes back to it, and so does the last attempt that fails
 		}
 		if !slot {
 			if slot = o.enter(dest); !slot {
@@ -660,29 +965,34 @@ func (o *Observer) race(dest string, ip netip.Addr, port int, hello []byte, dire
 				return
 			}
 		}
-		e := engines[next]
 		next++
-		start(e.Name, func(ctx context.Context) (net.Conn, error) {
-			return socks.Dial(ctx, nil, e.Addr, ip.String(), port)
-		})
+		start(enginePath(engines[next-1], ip, port))
 	}
+	var refused []outcome // the engines' alerts, for the report
 	fail := func(f outcome) {
 		failures = append(failures, f)
-		ev := blockEvidence(f.err)
+		ev := blockEvidence(f.err) || (errors.Is(f.err, errDecoyTaken) && alert == nil) || (listed && !isTimeout(f.err))
 		if f.name == "direct" {
 			ev = directEvidence(f.err)
 			blocked = blocked || ev
 		}
 		evidence = evidence || ev
 	}
-	if directFailed != nil {
-		fail(*directFailed)
+	if leadFailed != nil {
+		fail(*leadFailed)
 		escalate()
 	} else {
-		start("direct", func(ctx context.Context) (net.Conn, error) { return o.opt.Dial(ctx, "tcp", dest) })
+		// On a line that lost the ClientHello four times the answer comes
+		// after some 15 s, and without us the program would still be there.
+		lead.patient = true
+		start(lead)
 	}
 
-	hedge := time.NewTimer(o.opt.Hedge)
+	first := o.opt.Hedge
+	if listed {
+		first *= 2 // see Options.Listed
+	}
+	hedge := time.NewTimer(first)
 	defer hedge.Stop()
 
 loop:
@@ -690,6 +1000,17 @@ loop:
 		select {
 		case a := <-results:
 			received++
+			if a.err == nil && fatalAlert(a.first) && (listed || a.name != lead.name) {
+				refused = append(refused, outcome{name: a.name, err: errAlert, took: a.took, connected: true})
+				if alert == nil {
+					alert = a
+				} else {
+					drop(a)
+				}
+				evidence = evidence || listed
+				escalate()
+				continue
+			}
 			if a.err == nil {
 				win = a
 				break loop
@@ -703,26 +1024,36 @@ loop:
 			break loop
 		}
 	}
+	if win == nil && o.ctx.Err() == nil {
+		win, alert = alert, nil // no path did better
+	}
+	for _, f := range refused {
+		if win != nil && win.name != f.name {
+			failures = append(failures, f)
+		}
+	}
 	cancel()
+	drop(alert)
 	if pending := launched - received; pending > 0 {
 		go func() {
 			for i := 0; i < pending; i++ {
-				if a := <-results; a.conn != nil {
-					a.conn.Close()
-					a.release()
-				}
+				drop(<-results)
 			}
 		}()
 	}
-	if win != nil && len(failures) == 0 && win.name == "direct" {
-		return win, nil, false, false // served by the direct attempt alone: nothing to report
+	if win != nil && len(failures) == 0 && win.name == lead.name {
+		return win, nil, false, false // served by the lead attempt alone: nothing to report
 	}
 	report = make(map[string]string, len(failures)+1)
 	for _, f := range failures {
 		report[f.name] = f.String()
 	}
 	if win == nil {
-		return nil, report, turnedAway(failures, len(engines), fetched), blocked
+		ladder := len(engines)
+		if listed {
+			ladder++ // the lead is an engine as well
+		}
+		return nil, report, turnedAway(failures, ladder, fetched), blocked
 	}
 	report[win.name] = fmt.Sprintf("ok %dms", win.took.Milliseconds())
 	return win, report, false, blocked
@@ -746,8 +1077,8 @@ func turnedAway(failures []outcome, engines int, fetched bool) bool {
 		if !f.connected || isTimeout(f.err) {
 			return false
 		}
-		if errors.Is(f.err, errCutInFlight) {
-			return false // the server answered: the cut came on the way, another path may pass
+		if errors.Is(f.err, errCutInFlight) || errors.Is(f.err, errDecoyTaken) {
+			return false // the server answered: what failed is the way there, another path may pass
 		}
 		n++
 	}
@@ -756,11 +1087,47 @@ func turnedAway(failures []outcome, engines int, fetched bool) bool {
 
 var errInjected = errors.New("non-TLS reply to ClientHello")
 
+// errAlert marks an engine that brought back a fatal TLS alert where another
+// path was taken: the event says so, and for a listed name's own engine the
+// entry gets another look at once.
+var errAlert = errors.New("the server answered with a TLS alert")
+
 // errCutInFlight marks an attempt the server answered and something on the
 // way cut while the rest of the server's first flight was coming: the DPI
 // that resets a TLS 1.2 flow at the certificate. It wraps what ended the
 // read.
 var errCutInFlight = errors.New("cut during the server's first flight")
+
+// errDecoyTaken marks an attempt through a decoy engine (Engine.Decoy) that was
+// answered for the decoy: the server is there, this engine does not reach it
+// with the client's ClientHello.
+var errDecoyTaken = errors.New("the server answered the decoy ClientHello")
+
+// decoyTaken reports whether reply, the server's first record on an attempt
+// through a decoy engine, answers the decoy instead of hello: a TLS 1.3
+// ServerHello with another session ID (a server sends back the one it was
+// sent), or a fatal handshake_failure or unrecognized_name alert, which is
+// what a server says to a name it does not serve. A TLS 1.2 answer names
+// nothing of the ClientHello and cannot be told apart.
+func decoyTaken(hello, reply []byte) bool {
+	if len(reply) < 7 {
+		return false
+	}
+	if reply[0] == 0x15 {
+		return fatalAlert(reply) && (reply[6] == 40 || reply[6] == 112)
+	}
+	got, tls13, ok := sni.ServerSession(reply)
+	if !ok || !tls13 {
+		return false
+	}
+	want, ok := sni.SessionID(hello)
+	return ok && !bytes.Equal(got, want)
+}
+
+// fatalAlert reports whether reply is an alert that ends the handshake.
+func fatalAlert(reply []byte) bool {
+	return len(reply) >= 7 && reply[0] == 0x15 && reply[3] == 0 && reply[4] == 2 && reply[5] == 2
+}
 
 // isTimeout reports whether err is silence (a deadline) rather than an answer.
 func isTimeout(err error) bool {
@@ -784,9 +1151,9 @@ func tlsPrefix(b []byte) bool {
 // may cut the connection when it sees a blocked name in it, after the server's
 // first bytes have already come. Judged on those, the attempt would pass while
 // the client's handshake fails, and the next engine would never be tried.
-func (o *Observer) try(ctx context.Context, name string, dial func(context.Context) (net.Conn, error), hello []byte) *attempt {
+func (o *Observer) try(ctx context.Context, dest string, p path, hello []byte) *attempt {
 	t0 := time.Now()
-	a := &attempt{name: name}
+	a := &attempt{name: p.name}
 	fail := func(err error) *attempt {
 		a.err, a.took = err, time.Since(t0)
 		if a.conn != nil {
@@ -797,8 +1164,17 @@ func (o *Observer) try(ctx context.Context, name string, dial func(context.Conte
 		return a
 	}
 
-	dctx, cancel := context.WithTimeout(ctx, o.opt.ConnectTimeout)
-	conn, err := dial(dctx)
+	if random, ok := sni.Random(hello); ok {
+		id := sentHello{random, dest}
+		o.sending(id, 1)
+		defer o.sending(id, -1)
+	}
+	connect, firstByte := o.opt.ConnectTimeout, o.opt.FirstByte
+	if p.patient {
+		connect, firstByte = 2*connect, 2*firstByte
+	}
+	dctx, cancel := context.WithTimeout(ctx, connect)
+	conn, err := p.dial(dctx)
 	cancel()
 	if err != nil {
 		return fail(err)
@@ -809,10 +1185,19 @@ func (o *Observer) try(ctx context.Context, name string, dial func(context.Conte
 	defer stop()
 
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if ctx.Err() != nil {
+		// Cancelled before the deadline above was set: it wrote over the one
+		// that was to unblock the write below.
+		return fail(context.Canceled)
+	}
 	if _, err := conn.Write(hello); err != nil {
 		return fail(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(o.opt.FirstByte))
+	_ = conn.SetReadDeadline(time.Now().Add(firstByte))
+	if ctx.Err() != nil {
+		// The same for the read below.
+		return fail(context.Canceled)
+	}
 	a.buf = helloBufPool.Get().(*[]byte)
 	buf := *a.buf
 	// A real server answers a ClientHello with a handshake record or an alert.
@@ -835,6 +1220,29 @@ func (o *Observer) try(ctx context.Context, name string, dial func(context.Conte
 			if idle++; idle >= 100 {
 				return fail(io.ErrNoProgress)
 			}
+		}
+	}
+	if p.decoy {
+		// Whose ClientHello this answers shows only in the whole first record,
+		// which comes in the same round trip. A connection that ends inside
+		// it is not one to hand to the client while another engine may open.
+		for idle, want := 0, min(5+(int(buf[3])<<8|int(buf[4])), len(buf)); n < want; {
+			m, err := conn.Read(buf[n:])
+			n += m
+			if n >= want {
+				break
+			}
+			if err != nil {
+				return fail(fmt.Errorf("%w: %w", errCutInFlight, err))
+			}
+			if m == 0 {
+				if idle++; idle >= 100 {
+					return fail(io.ErrNoProgress)
+				}
+			}
+		}
+		if decoyTaken(hello, buf[:n]) {
+			return fail(errDecoyTaken)
 		}
 	}
 	if !sni.OffersTLS13(hello) {
@@ -895,6 +1303,23 @@ func serverFlightDone(b []byte) bool {
 	return false
 }
 
+// localBuffer is how much one connection may hold in each direction on its way
+// through this machine, between sing-box, us and an engine. macOS lets every
+// socket buffer grow to 4 MB, and a loopback connection fills it at once,
+// however slow the line behind it is: an upload was taken in whole while the
+// line had most of it still to carry, the program stood at 100 % and waited for
+// an answer until it gave up. This much still passes 1 GB/s.
+const localBuffer = 128 << 10
+
+// keepSmall holds a local connection to localBuffer. Only on macOS, where this
+// was measured.
+func keepSmall(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok && runtime.GOOS == "darwin" {
+		_ = tc.SetReadBuffer(localBuffer)
+		_ = tc.SetWriteBuffer(localBuffer)
+	}
+}
+
 func closeWrite(c net.Conn) {
 	if cw, ok := c.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
@@ -903,17 +1328,19 @@ func closeWrite(c net.Conn) {
 	c.Close()
 }
 
-// bufPool holds relay buffers, two per live flow for its whole life (idle
-// HTTP/2 and WebSocket flows included), so their size multiplies by the flow
-// count. 16 KiB matches the largest TLS record: a bigger buffer only adds
-// memory, since a read rarely returns more than one record's worth anyway.
+// bufPool holds relay buffers, one per direction of a flow that is moving
+// data (copyIdle gives it back while its side waits; elsewhere a flow keeps
+// both for its whole life), so their size multiplies by the flow count.
+// 16 KiB matches the largest TLS record: a bigger buffer only adds memory,
+// since a read rarely returns more than one record's worth anyway.
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
 
 // relay shuttles bytes both ways. A clean EOF half-closes the other side; an
-// error tears both down, and so does Close: only the client's socket is
-// tracked, and after a client that half-closed the copy from the server reads
-// on with nothing left to wake it (seen: a shutdown that waited on one such
-// flow for as long as its server kept the connection).
+// error tears both down (a reset as a reset, see passReset), and so does
+// Close: only the client's socket is tracked, and after a client that
+// half-closed the copy from the server reads on with nothing left to wake it
+// (seen: a shutdown that waited on one such flow for as long as its server
+// kept the connection).
 func (o *Observer) relay(a, b net.Conn) {
 	stop := context.AfterFunc(o.ctx, func() {
 		a.Close()
@@ -923,10 +1350,21 @@ func (o *Observer) relay(a, b net.Conn) {
 	var wg sync.WaitGroup
 	cp := func(dst, src net.Conn) {
 		defer wg.Done()
-		bp := bufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(dst, src, *bp)
-		bufPool.Put(bp)
+		var err error
+		if tc, ok := src.(*net.TCPConn); ok && idleCopy {
+			err = copyIdle(dst, tc)
+		} else {
+			bp := bufPool.Get().(*[]byte)
+			// Bare, so that the pooled buffer is the one used: a *net.TCPConn
+			// offers ReadFrom and WriteTo, which io.CopyBuffer prefers and
+			// which, where the system has nothing faster (macOS, Windows), copy
+			// through a buffer of their own, 32 KiB allocated for each
+			// direction of each flow.
+			_, err = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
+			bufPool.Put(bp)
+		}
 		if err != nil {
+			passReset(err, a, b)
 			a.Close()
 			b.Close()
 			return
@@ -935,7 +1373,7 @@ func (o *Observer) relay(a, b net.Conn) {
 	}
 	wg.Add(2)
 	go cp(a, b)
-	go cp(b, a)
+	cp(b, a) // on the flow's own goroutine, which would only wait: one stack less per flow
 	wg.Wait()
 	a.Close()
 	b.Close()

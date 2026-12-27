@@ -90,14 +90,14 @@ func base58OK(addr string) bool {
 	return bytes.Equal(h[:4], b[21:])
 }
 
-// The macOS app has its own copy of the three; it must say the same.
+// The macOS app has its own copy of them; it must say the same.
 func TestMacAppAgrees(t *testing.T) {
 	b, err := os.ReadFile("../../macos-app/Sources/Donate.swift")
 	if err != nil {
 		t.Fatal(err)
 	}
 	src := string(b)
-	for name, want := range map[string]string{"sponsors": SponsorsURL, "btc": BTC, "usdt": USDT} {
+	for name, want := range map[string]string{"repo": RepoURL, "sponsors": SponsorsURL, "btc": BTC, "usdt": USDT} {
 		m := regexp.MustCompile(`static let ` + name + ` = "([^"]*)"`).FindStringSubmatch(src)
 		if m == nil {
 			t.Errorf("Donate.swift has no %s", name)

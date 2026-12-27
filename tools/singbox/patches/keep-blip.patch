@@ -1,0 +1,659 @@
+AutoDPI's change to sing-box 1.14.9: a default route that went and came back
+as it was does not end the connections.
+
+sing-box ends every connection, and every UDP session, each time the default
+interface comes back, whatever the reason it went for. On a weak Wi-Fi or a
+phone's hotspot the route goes for some seconds, several times a day, and comes
+back with the same address: without a TUN in between the system keeps the
+connections over such a gap, and a call, a download or an SSH session just goes
+on.
+
+They are kept when, within a minute, the same interface is back (index, name,
+hardware address, flags, MTU) with the same IPv4 addresses, and behind the same
+router as far as the system can tell (address, hardware address). IPv6 networks
+that come or go end nothing: they come back seconds after IPv4, and a provider
+or a phone changes them while every IPv4 connection goes on. Everything else
+ends the connections as before: another interface or address, two phones that
+hand out the same address (also when the second one's hardware address is known
+only later), a longer absence, and a sleep, also when the loss is seen only
+after the wake. A reset that is owed stays owed until it has run, whatever comes
+in between. The resolvers' connections are renewed in every case.
+
+A UDP session used to end by itself in the gap, with the first packet that
+found no route, and to come back from another port, which the other side of a
+call or a game does not know. Such a packet is now lost like any other, once
+the session has sent one.
+
+A connection the router forgot in the meantime is noticed by its keepalive
+(60 s in our configuration) or by the next byte sent, as without sing-box.
+
+Applied by scripts/build-singbox.sh to the vendored source; SB_TEST=1 also
+runs the tests at the end.
+
+diff --git a/common/iponly/conn.go b/common/iponly/conn.go
+index 86e9e99..b095d7a 100644
+--- a/common/iponly/conn.go
++++ b/common/iponly/conn.go
+@@ -1,8 +1,11 @@
+ package iponly
+ 
+ import (
++	"errors"
+ 	"net"
+ 	"os"
++	"sync/atomic"
++	"syscall"
+ 
+ 	"github.com/sagernet/sing/common/buf"
+ 	"github.com/sagernet/sing/common/bufio"
+@@ -14,6 +17,7 @@ import (
+ type PacketConn struct {
+ 	N.NetPacketConn
+ 	logger logger.Logger
++	sent   atomic.Bool // AutoDPI: a packet has left
+ }
+ 
+ func NewPacketConn(logger logger.Logger, conn net.PacketConn) *PacketConn {
+@@ -38,9 +42,42 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
+ 		c.logger.Debug("dropped packet to non-IP destination ", destination)
+ 		return nil
+ 	}
+-	return c.NetPacketConn.WritePacket(buffer, destination)
++	return c.lost(c.NetPacketConn.WritePacket(buffer, destination))
+ }
+ 
++// lost turns the error of a packet that had no way out (the default route is
++// gone for the moment) into a lost packet, once one has been sent: an error
++// ends the session, and the next packet leaves from another port, which the
++// other side of a call or a game does not know. A program's own socket
++// outlives such an error too.
++func (c *PacketConn) lost(err error) error {
++	if err == nil {
++		c.sent.Store(true)
++		return nil
++	}
++	var errno syscall.Errno
++	if !c.sent.Load() || !errors.As(err, &errno) {
++		return err
++	}
++	switch errno {
++	case syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.EHOSTDOWN, syscall.EADDRNOTAVAIL:
++	case wsaEADDRNOTAVAIL, wsaENETDOWN, wsaENETUNREACH, wsaEHOSTDOWN, wsaEHOSTUNREACH:
++	default:
++		return err
++	}
++	c.logger.Debug("dropped packet: ", err)
++	return nil
++}
++
++// Winsock's own codes; no other system has errors with these numbers.
++const (
++	wsaEADDRNOTAVAIL = syscall.Errno(10049)
++	wsaENETDOWN      = syscall.Errno(10050)
++	wsaENETUNREACH   = syscall.Errno(10051)
++	wsaEHOSTDOWN     = syscall.Errno(10064)
++	wsaEHOSTUNREACH  = syscall.Errno(10065)
++)
++
+ func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+ 	writer, created := bufio.CreatePacketBatchWriter(c.NetPacketConn)
+ 	if !created {
+@@ -85,7 +122,7 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
+ 	if writeIndex == 0 {
+ 		return nil
+ 	}
+-	return w.writer.WritePacketBatch(buffers[:writeIndex], destinations[:writeIndex])
++	return w.lost(w.writer.WritePacketBatch(buffers[:writeIndex], destinations[:writeIndex]))
+ }
+ 
+ var (
+diff --git a/common/iponly/lost_test.go b/common/iponly/lost_test.go
+new file mode 100644
+index 0000000..4bdb6ae
+--- /dev/null
++++ b/common/iponly/lost_test.go
+@@ -0,0 +1,60 @@
++package iponly
++
++import (
++	"errors"
++	"net"
++	"os"
++	"syscall"
++	"testing"
++
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type failingConn struct {
++	N.NetPacketConn
++	err error
++}
++
++func (c *failingConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
++	buffer.Release()
++	return c.err
++}
++
++func (c *failingConn) WritePacketBatch(buffers []*buf.Buffer, _ []M.Socksaddr) error {
++	buf.ReleaseMulti(buffers)
++	return c.err
++}
++
++// The copy loop that carries a session ends it with the first error.
++func TestAPacketWithoutARouteDoesNotEndTheSession(t *testing.T) {
++	noRoute := &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", syscall.ENETUNREACH)}
++	destination := M.ParseSocksaddrHostPort("192.0.2.1", 9)
++	for name, send := range map[string]func(c *PacketConn) error{
++		"one": func(c *PacketConn) error { return c.WritePacket(buf.As([]byte("x")).ToOwned(), destination) },
++		"batch": func(c *PacketConn) error {
++			writer, _ := c.CreatePacketBatchWriter()
++			return writer.WritePacketBatch([]*buf.Buffer{buf.As([]byte("x")).ToOwned()}, []M.Socksaddr{destination})
++		},
++	} {
++		conn := &failingConn{err: noRoute}
++		c := &PacketConn{NetPacketConn: conn, logger: logger.NOP()}
++		if err := send(c); !errors.Is(err, syscall.ENETUNREACH) {
++			t.Errorf("%s: a session that never sent anything must report the missing route, got %v", name, err)
++		}
++		conn.err = nil
++		if err := send(c); err != nil {
++			t.Fatal(err)
++		}
++		conn.err = noRoute
++		if err := send(c); err != nil {
++			t.Errorf("%s: the session ends over a packet without a route: %v", name, err)
++		}
++		conn.err = net.ErrClosed
++		if err := send(c); !errors.Is(err, net.ErrClosed) {
++			t.Errorf("%s: another error is swallowed, got %v", name, err)
++		}
++	}
++}
+diff --git a/route/network.go b/route/network.go
+index 8a34756..61ee63f 100644
+--- a/route/network.go
++++ b/route/network.go
+@@ -64,6 +64,10 @@ type NetworkManager struct {
+ 	interfaceUpdateCancel   context.CancelFunc
+ 	bindInterface           common.TypedValue[*control.Interface]
+ 	networkResetPending     bool
++	connectionResetPending  bool               // AutoDPI: the reset also ends the connections
++	lastInterface           *control.Interface // AutoDPI: the default interface the connections were opened on
++	lastGateway             gateway            // AutoDPI: the router behind it
++	interfaceLostAt         time.Time          // AutoDPI: since when there is none, by the wall clock
+ 	resetRunAccess          sync.Mutex
+ 	powerUpdateAccess       sync.Mutex
+ 	powerUpdateCancel       context.CancelFunc
+@@ -551,11 +555,19 @@ func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
+ 		defaultInterface = r.interfaceMonitor.DefaultInterface()
+ 	}
+ 	if defaultInterface == nil {
++		if r.interfaceLostAt.IsZero() {
++			r.interfaceLostAt = time.Now().Round(0)
++		}
+ 		r.pauseManager.NetworkPause()
+ 		r.logger.Error("missing default interface")
+ 		return
+ 	}
+ 	r.pauseManager.NetworkWake()
++	if !r.isInterfaceBlip(defaultInterface, time.Now()) {
++		r.connectionResetPending = r.connectionResetPending || r.networkResetPending
++	}
++	r.lastInterface = defaultInterface
++	r.interfaceLostAt = time.Time{}
+ 	if r.interfaceUpdateCancel != nil {
+ 		r.interfaceUpdateCancel()
+ 	}
+@@ -604,12 +616,16 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
+ 	r.updateNetworkEnvironment()
+ 	r.interfaceUpdateAccess.Lock()
+ 	resetNetwork := ctx.Err() == nil && r.networkResetPending
++	resetConnections := r.connectionResetPending
+ 	if resetNetwork {
+-		r.networkResetPending = false
++		r.networkResetPending, r.connectionResetPending = false, false
+ 	}
+ 	r.interfaceUpdateAccess.Unlock()
+-	if resetNetwork {
++	if resetNetwork && resetConnections {
+ 		r.ResetNetwork(ctx)
++	} else if resetNetwork {
++		r.logger.Info("default interface is back as it was, connections are kept")
++		r.router.ResetNetwork() // the resolvers' connections: a new one costs nothing, a dead one a lookup
+ 	}
+ }
+ 
+diff --git a/route/network_blip.go b/route/network_blip.go
+new file mode 100644
+index 0000000..e39d99a
+--- /dev/null
++++ b/route/network_blip.go
+@@ -0,0 +1,67 @@
++package route
++
++import (
++	"net/netip"
++	"time"
++
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/control"
++)
++
++// interfaceBlip is how long the default interface may be gone for its
++// connections to outlive it. AutoDPI's daemon gives up the capture after the
++// same time.
++const interfaceBlip = time.Minute
++
++// isInterfaceBlip reports whether defaultInterface is the one the connections
++// were opened on, gone for less than interfaceBlip or not at all, with the IPv4
++// addresses it had.
++func (r *NetworkManager) isInterfaceBlip(defaultInterface *control.Interface, now time.Time) bool {
++	if r.lastInterface == nil || tun.InterfaceChanged(onlyIPv4(r.lastInterface), onlyIPv4(defaultInterface)) {
++		return false
++	}
++	if r.interfaceLostAt.IsZero() {
++		return true
++	}
++	// By the wall clock, which goes on while the machine sleeps. The loss is
++	// often seen only after the wake: then the sleep counts from its start.
++	lostAt := r.interfaceLostAt
++	if slept, woke := lastSleep(); slept.Before(lostAt) && woke.After(lostAt.Add(-interfaceBlip)) {
++		lostAt = slept
++	}
++	away := now.Round(0).Sub(lostAt)
++	return away >= 0 && away < interfaceBlip
++}
++
++func onlyIPv4(it *control.Interface) *control.Interface {
++	only := *it
++	only.Addresses = common.Filter(it.Addresses, func(address netip.Prefix) bool { return address.Addr().Is4() })
++	return &only
++}
++
++type gateway struct {
++	address         netip.Addr
++	hardwareAddress string // empty: not known (yet)
++}
++
++// updateGateway notes the router behind the default interface. Another one is
++// another network even when it gave this machine the same address, as two
++// phones may: none of the connections exist there. Its hardware address is often
++// known only after the interface event, so the reset is started from here.
++func (r *NetworkManager) updateGateway(current gateway) {
++	r.interfaceUpdateAccess.Lock()
++	defer r.interfaceUpdateAccess.Unlock()
++	last := r.lastGateway
++	if current.address == last.address && current.hardwareAddress == "" {
++		return
++	}
++	if last.address.IsValid() && (current.address != last.address ||
++		last.hardwareAddress != "" && current.hardwareAddress != last.hardwareAddress) {
++		r.networkResetPending, r.connectionResetPending = true, true
++		if r.startedCtx != nil {
++			r.dispatchInterfaceUpdateLocked()
++		}
++	}
++	r.lastGateway = current
++}
+diff --git a/route/network_blip_darwin.go b/route/network_blip_darwin.go
+new file mode 100644
+index 0000000..6bb51bb
+--- /dev/null
++++ b/route/network_blip_darwin.go
+@@ -0,0 +1,21 @@
++package route
++
++import (
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// lastSleep is when the machine last went to sleep and woke. A variable for
++// the tests.
++var lastSleep = func() (slept, woke time.Time) {
++	sleepTime, err := unix.SysctlTimeval("kern.sleeptime")
++	if err != nil {
++		return
++	}
++	wakeTime, err := unix.SysctlTimeval("kern.waketime")
++	if err != nil {
++		return
++	}
++	return time.Unix(sleepTime.Unix()), time.Unix(wakeTime.Unix())
++}
+diff --git a/route/network_blip_other.go b/route/network_blip_other.go
+new file mode 100644
+index 0000000..8753bf5
+--- /dev/null
++++ b/route/network_blip_other.go
+@@ -0,0 +1,8 @@
++//go:build !darwin
++
++package route
++
++import "time"
++
++// On Windows the wake itself resets the network (notifyWindowsPowerEvent).
++var lastSleep = func() (slept, woke time.Time) { return }
+diff --git a/route/network_blip_test.go b/route/network_blip_test.go
+new file mode 100644
+index 0000000..08c16c0
+--- /dev/null
++++ b/route/network_blip_test.go
+@@ -0,0 +1,296 @@
++package route
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/common/logger"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/sing/service/pause"
++)
++
++type blipMonitor struct {
++	tun.DefaultInterfaceMonitor
++	current atomic.Pointer[control.Interface]
++}
++
++func (m *blipMonitor) DefaultInterface() *control.Interface { return m.current.Load() }
++
++type blipRouter struct {
++	adapter.Router
++	resets atomic.Int32
++}
++
++func (r *blipRouter) ResetNetwork() { r.resets.Add(1) }
++
++type blipConnections struct {
++	adapter.ConnectionManager
++	closed atomic.Int32
++	block  chan struct{}
++}
++
++func (c *blipConnections) CloseAll() {
++	c.closed.Add(1)
++	if c.block != nil {
++		<-c.block
++	}
++}
++
++type (
++	blipEndpoints struct{ adapter.EndpointManager }
++	blipInbounds  struct{ adapter.InboundManager }
++	blipOutbounds struct{ adapter.OutboundManager }
++)
++
++func (blipEndpoints) Endpoints() []adapter.Endpoint { return nil }
++func (blipInbounds) Inbounds() []adapter.Inbound    { return nil }
++func (blipOutbounds) Outbounds() []adapter.Outbound { return nil }
++
++// blipLogger counts the updates by the line each one begins with.
++type blipLogger struct {
++	logger.ContextLogger
++	updates atomic.Int32
++}
++
++func (l *blipLogger) Info(...any) { l.updates.Add(1) }
++
++type blipRig struct {
++	*NetworkManager
++	monitor     *blipMonitor
++	router      *blipRouter
++	connections *blipConnections
++}
++
++func newBlipRig(t *testing.T, first *control.Interface) *blipRig {
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	saved := lastSleep
++	lastSleep = func() (slept, woke time.Time) { return time.Unix(0, 0), time.Unix(0, 0) }
++	t.Cleanup(func() { lastSleep = saved })
++	rig := &blipRig{monitor: new(blipMonitor), router: new(blipRouter), connections: new(blipConnections)}
++	rig.monitor.current.Store(first)
++	updates := &blipLogger{ContextLogger: logger.NOP()}
++	rig.NetworkManager = &NetworkManager{
++		ctx: ctx, startedCtx: ctx,
++		logger:              updates,
++		autoDetectInterface: true,
++		interfaceMonitor:    rig.monitor,
++		pauseManager:        service.FromContext[pause.Manager](pause.WithDefaultManager(ctx)),
++		router:              rig.router,
++		connectionManager:   rig.connections,
++		endpoint:            blipEndpoints{},
++		inbound:             blipInbounds{},
++		outbound:            blipOutbounds{},
++	}
++	rig.interfaceUpdateAccess.Lock()
++	rig.dispatchInterfaceUpdateLocked() // as Start does
++	rig.interfaceUpdateAccess.Unlock()
++	for first != nil && updates.updates.Load() == 0 {
++		time.Sleep(time.Millisecond)
++	}
++	rig.settle()
++	return rig
++}
++
++// settle waits for what the last event started: the reset it asked for is
++// first taken, then run under resetRunAccess.
++func (r *blipRig) settle() {
++	for r.monitor.DefaultInterface() != nil {
++		r.interfaceUpdateAccess.Lock()
++		pending := r.networkResetPending
++		r.interfaceUpdateAccess.Unlock()
++		if !pending {
++			break
++		}
++		time.Sleep(time.Millisecond)
++	}
++	r.resetRunAccess.Lock()
++	defer r.resetRunAccess.Unlock()
++}
++
++// event is what the interface monitor does: it tells only of a change.
++func (r *blipRig) event(next *control.Interface) {
++	if tun.InterfaceChanged(r.monitor.current.Swap(next), next) {
++		r.notifyInterfaceUpdate(next, 0)
++	}
++}
++
++// The index is one no system has, so that nothing here depends on the routes
++// of the machine the test runs on.
++func blipInterface(index int, name string, addresses ...string) *control.Interface {
++	it := &control.Interface{Index: 1<<20 + index, MTU: 1500, Name: name, Flags: net.FlagUp | net.FlagRunning}
++	for _, address := range addresses {
++		it.Addresses = append(it.Addresses, netip.MustParsePrefix(address))
++	}
++	return it
++}
++
++func TestConnectionsOutliveAnInterfaceBlip(t *testing.T) {
++	wifi := func() *control.Interface { return blipInterface(1, "en0", "192.168.43.7/24") }
++	cable := func() *control.Interface { return blipInterface(2, "en5", "192.168.1.20/24") }
++	lost := func(ago time.Duration) func(*blipRig) {
++		return func(r *blipRig) { r.interfaceLostAt = r.interfaceLostAt.Add(-ago) }
++	}
++	slept := func(from, to time.Duration) func(*blipRig) {
++		return func(*blipRig) {
++			now := time.Now()
++			lastSleep = func() (time.Time, time.Time) { return now.Add(-from), now.Add(-to) }
++		}
++	}
++	for _, c := range []struct {
++		name   string
++		first  *control.Interface
++		steps  []any // *control.Interface: an event; func: done in between
++		closed int32
++		resets int32 // the resolvers' connections
++	}{
++		{"gone and back", wifi(), []any{nil, wifi()}, 0, 1},
++		{"three times in a row", wifi(), []any{nil, wifi(), nil, wifi(), nil, wifi()}, 0, 3},
++		{"another address", wifi(), []any{nil, blipInterface(1, "en0", "192.168.43.8/24")}, 1, 1},
++		{"another network of the same address", wifi(), []any{nil, blipInterface(1, "en0", "192.168.43.7/16")}, 1, 1},
++		{"another interface", wifi(), []any{nil, cable()}, 1, 1},
++		{"the adapter plugged in again, under a new number", cable(), []any{nil, blipInterface(3, "en5", "192.168.1.20/24")}, 1, 1},
++		{"another interface without a gap", wifi(), []any{cable()}, 1, 1},
++		{"and back to the first without a gap", wifi(), []any{cable(), wifi()}, 2, 2},
++		{"over another interface back to the first", wifi(), []any{nil, cable(), nil, wifi()}, 2, 2},
++		{"back without its address, then with it", wifi(), []any{nil, blipInterface(1, "en0"), wifi()}, 2, 2},
++		{"IPv6 comes a moment later", blipInterface(1, "en0", "192.168.43.7/24", "2001:db8::7/64"),
++			[]any{nil, wifi(), blipInterface(1, "en0", "192.168.43.7/24", "2001:db8::9/64")}, 0, 2},
++		{"another IPv6 network comes a moment later", blipInterface(1, "en0", "192.168.43.7/24", "2001:db8::7/64"),
++			[]any{nil, wifi(), blipInterface(1, "en0", "192.168.43.7/24", "2001:db8:1::9/64")}, 0, 2},
++		{"IPv6 for the first time", wifi(), []any{blipInterface(1, "en0", "192.168.43.7/24", "2001:db8::9/64")}, 0, 1},
++		{"another temporary IPv6 address of the same network", blipInterface(1, "en0", "192.168.43.7/24", "2001:db8::7/64"),
++			[]any{nil, blipInterface(1, "en0", "192.168.43.7/24", "2001:db8::9/64")}, 0, 1},
++		{"59 s", wifi(), []any{nil, lost(59 * time.Second), wifi()}, 0, 1},
++		{"61 s", wifi(), []any{nil, lost(61 * time.Second), wifi()}, 1, 1},
++		{"the clock was set back", wifi(), []any{nil, lost(-time.Hour), wifi()}, 1, 1},
++		{"slept two hours, the loss seen after the wake", wifi(), []any{nil, slept(2*time.Hour, 3*time.Second), wifi()}, 1, 1},
++		{"slept 20 s, the loss seen after the wake", wifi(), []any{nil, slept(20*time.Second, 3*time.Second), wifi()}, 0, 1},
++		{"slept for hours this morning", wifi(), []any{nil, slept(9*time.Hour, time.Hour), wifi()}, 0, 1},
++		{"no network at the start", nil, []any{wifi()}, 1, 1},
++		{"no network at the start, then a blip", nil, []any{wifi(), nil, wifi()}, 1, 2},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			r := newBlipRig(t, c.first)
++			for _, step := range c.steps {
++				switch it := step.(type) {
++				case nil:
++					r.event(nil)
++				case *control.Interface:
++					r.event(it)
++				case func(*blipRig):
++					it(r)
++				}
++				r.settle()
++			}
++			if closed, resets := r.connections.closed.Load(), r.router.resets.Load(); closed != c.closed || resets != c.resets {
++				t.Errorf("connections ended %d times, want %d; resolvers reset %d times, want %d", closed, c.closed, resets, c.resets)
++			}
++		})
++	}
++}
++
++// A blip on the new network while the reset for it still waits (another one is
++// running) must not turn that reset into a kept one: the connections of the
++// network before are still open.
++func TestABlipDoesNotUndoAPendingReset(t *testing.T) {
++	r := newBlipRig(t, blipInterface(1, "en0", "192.168.43.7/24"))
++	r.connections.block = make(chan struct{})
++	r.event(blipInterface(2, "en5", "192.168.1.20/24"))
++	for r.connections.closed.Load() == 0 { // until this reset is running
++		time.Sleep(time.Millisecond)
++	}
++	wifi := func() *control.Interface { return blipInterface(1, "en0", "10.0.0.7/24") }
++	r.event(wifi())
++	r.event(nil)
++	r.event(wifi())
++	close(r.connections.block)
++	r.settle()
++	if closed := r.connections.closed.Load(); closed != 2 {
++		t.Errorf("connections ended %d times, want 2", closed)
++	}
++}
++
++// Two phones give the same address and call themselves the same.
++func TestAnotherRouterIsAnotherNetwork(t *testing.T) {
++	phone := func() *control.Interface { return blipInterface(1, "en0", "172.20.10.2/28") }
++	router := func(address, hardwareAddress string) gateway {
++		return gateway{netip.MustParseAddr(address), hardwareAddress}
++	}
++	for _, c := range []struct {
++		name          string
++		before, after gateway
++		closed        int32
++	}{
++		{"the same", router("172.20.10.1", "02:00:00:00:00:01"), router("172.20.10.1", "02:00:00:00:00:01"), 0},
++		{"not known yet", router("172.20.10.1", "02:00:00:00:00:01"), router("172.20.10.1", ""), 0},
++		{"was not known", router("172.20.10.1", ""), router("172.20.10.1", "02:00:00:00:00:01"), 0},
++		{"another one at the same address", router("172.20.10.1", "02:00:00:00:00:01"), router("172.20.10.1", "02:00:00:00:00:02"), 1},
++		{"at another address", router("172.20.10.1", ""), router("172.20.10.3", ""), 1},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			r := newBlipRig(t, phone())
++			r.updateGateway(c.before)
++			r.event(nil)
++			r.settle()
++			r.updateGateway(c.after) // what updateNetworkEnvironment does before the reset
++			r.event(phone())
++			r.settle()
++			if closed := r.connections.closed.Load(); closed != c.closed {
++				t.Errorf("connections ended %d times, want %d", closed, c.closed)
++			}
++		})
++	}
++}
++
++// The second phone's hardware address is known only after the return.
++func TestAnotherRouterSeenLate(t *testing.T) {
++	phone := func() *control.Interface { return blipInterface(1, "en0", "172.20.10.2/28") }
++	router := func(hardwareAddress string) gateway {
++		return gateway{netip.MustParseAddr("172.20.10.1"), hardwareAddress}
++	}
++	r := newBlipRig(t, phone())
++	r.updateGateway(router("02:00:00:00:00:01"))
++	r.event(nil)
++	r.updateGateway(router(""))
++	r.event(phone())
++	r.settle()
++	r.updateGateway(router("02:00:00:00:00:02"))
++	r.settle()
++	if closed := r.connections.closed.Load(); closed != 1 {
++		t.Fatalf("connections ended %d times, want 1", closed)
++	}
++	r.event(nil) // the next blip owes nothing
++	r.event(phone())
++	r.settle()
++	if closed := r.connections.closed.Load(); closed != 1 {
++		t.Errorf("a harmless blip ended the connections")
++	}
++}
++
++func TestInterfaceEventsInParallel(t *testing.T) {
++	r := newBlipRig(t, blipInterface(1, "en0", "192.168.43.7/24"))
++	var group sync.WaitGroup
++	for i := range 8 {
++		group.Go(func() {
++			for range 50 {
++				if i%2 == 0 {
++					r.event(nil)
++				} else {
++					r.event(blipInterface(i, "en0", "192.168.43.7/24"))
++				}
++				r.updateNetworkEnvironment()
++			}
++		})
++	}
++	group.Wait()
++	r.settle()
++}
+diff --git a/route/network_environment.go b/route/network_environment.go
+index ac10b30..586bf6b 100644
+--- a/route/network_environment.go
++++ b/route/network_environment.go
+@@ -55,6 +55,9 @@ func (r *NetworkManager) updateNetworkEnvironment() {
+ 			wifiSSID = wifiState.SSID
+ 		} else if len(gateways) > 0 {
+ 			hardwareAddresses := systemNeighborHardwareAddresses(defaultInterface.Interface.Index, gateways)
++			if gateways[0].Is4() {
++				r.updateGateway(gateway{gateways[0], hardwareAddresses[gateways[0]].String()})
++			}
+ 			for _, gateway := range gateways {
+ 				hardwareAddress := hardwareAddresses[gateway]
+ 				if len(hardwareAddress) > 0 {

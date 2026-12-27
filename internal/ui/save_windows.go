@@ -73,8 +73,11 @@ func RunElevated(exe, args string, wait bool) (uint32, error) {
 		return 0, nil
 	}
 	defer windows.CloseHandle(info.hProcess)
-	if _, err := windows.WaitForSingleObject(info.hProcess, 5*60*1000); err != nil {
+	switch ev, err := windows.WaitForSingleObject(info.hProcess, 5*60*1000); {
+	case err != nil:
 		return 0, err
+	case ev == uint32(windows.WAIT_TIMEOUT): // its exit code would read as "259"
+		return 0, errors.New(i18n.T("işlem beş dakikada bitmedi; arkada sürüyor olabilir", "it did not finish in five minutes; it may still be running"))
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(info.hProcess, &code); err != nil {

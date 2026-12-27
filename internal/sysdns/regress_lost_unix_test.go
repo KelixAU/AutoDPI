@@ -4,6 +4,7 @@ package sysdns
 
 import (
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -117,5 +118,58 @@ func TestRegressAHandChangeIsStillRespected(t *testing.T) {
 	}
 	if got := f.dns["Wi-Fi"]; len(got) != 1 || got[0] != "9.9.9.9" {
 		t.Fatalf("after another take and release: %v, want 9.9.9.9", got)
+	}
+}
+
+// Two network locations: leaving one while the resolver is held must not make
+// our address its own setting, whether both have the same setting or the
+// service was started again on the other one.
+func TestEveryLocationGetsItsOwnSettingBack(t *testing.T) {
+	for _, other := range [][]string{nil, {"9.9.9.9"}} {
+		m, f := rig(t)
+		f.where = "Home"
+		play(t, m, "t")
+		first := f.dns["Wi-Fi"]
+		f.where, f.dns["Wi-Fi"] = "Work", other
+		play(t, m, "trtr")
+		if got := f.dns["Wi-Fi"]; !slices.Equal(got, other) {
+			t.Errorf("Work, set to %v: resolver = %v", other, got)
+		}
+		f.where, f.dns["Wi-Fi"] = "Home", first
+		play(t, m, "tr")
+		if got := f.dns["Wi-Fi"]; len(got) != 0 {
+			t.Errorf("Home (Work is set to %v): resolver = %v, want none set", other, got)
+		}
+	}
+}
+
+// The capture address set by hand while the resolver is not held stays, also
+// after an earlier change by hand set a record aside.
+func TestAHandSetCaptureAddressOutlivesAnOldRecord(t *testing.T) {
+	m, f := rig(t)
+	f.where = "Home"
+	play(t, m, "t")
+	f.dns["Wi-Fi"] = []string{"9.9.9.9"}
+	play(t, m, "r")
+	play(t, m, "tr")
+	f.dns["Wi-Fi"] = []string{Capture}
+	play(t, m, "r")
+	play(t, m, "tr")
+	if got := f.dns["Wi-Fi"]; !slices.Equal(got, []string{Capture}) {
+		t.Fatalf("resolver = %v, want the user's own %s", got, Capture)
+	}
+}
+
+// play runs steps on m: "t" takes the resolver, "r" gives it back.
+func play(t *testing.T, m *Manager, steps string) {
+	t.Helper()
+	for _, s := range steps {
+		do := m.Release
+		if s == 't' {
+			do = func() error { return m.Take("en0") }
+		}
+		if err := do(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

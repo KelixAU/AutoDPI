@@ -1,0 +1,21 @@
+AutoDPI's change to byedpi 0.17.3 (ciadpi): as many connections as the system
+allows may wait to be accepted.
+
+With room for ten, a page that opens twenty connections at once lost some of
+them: macOS resets what does not fit, and to AutoDPI that looks like an engine
+that does not open the site.
+
+Applied by scripts/build-byedpi.sh.
+
+diff --git a/proxy.c b/proxy.c
+--- a/proxy.c
++++ b/proxy.c
+@@ -981,7 +981,7 @@
+         close(srvfd);
+         return -1;
+     }
+-    if (listen(srvfd, 10)) {
++    if (listen(srvfd, SOMAXCONN)) {
+         uniperror("listen");
+         close(srvfd);
+         return -1;

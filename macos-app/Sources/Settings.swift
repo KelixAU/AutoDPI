@@ -7,7 +7,20 @@ import AppKit
 final class SettingsLauncher: ObservableObject {
     static let shared = SettingsLauncher()
 
-    @Published private(set) var lastError: String?
+    /// Why the page did not open. Not for good: the panel shows it in the
+    /// place of what the other buttons say ("Installed", where the report
+    /// went), and it stayed there over all of it until the next Open Settings.
+    @Published private(set) var lastError: String? {
+        didSet {
+            errorClear?.cancel()
+            guard lastError != nil else { return }
+            errorClear = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 20 * 1_000_000_000)
+                if !Task.isCancelled { self?.lastError = nil }
+            }
+        }
+    }
+    private var errorClear: Task<Void, Never>?
     private(set) var url: URL?
     private var process: Process?
     /// The program the page runs and its modification date when it started.
@@ -28,9 +41,9 @@ final class SettingsLauncher: ObservableObject {
         var candidates: [String] = []
         if let b = env["AUTODPI_BIN"], !b.isEmpty { candidates.append(b) }
         candidates += [
+            "/Library/Application Support/AutoDPI/autodpi",
             "/usr/local/bin/autodpi",
             "/opt/homebrew/bin/autodpi",
-            "/Library/Application Support/AutoDPI/autodpi",
             // A five-minute trial's copy (AppStore.startTrial), before any install.
             "/Library/Application Support/AutoDPI/trial/autodpi",
         ]

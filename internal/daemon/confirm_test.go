@@ -319,7 +319,7 @@ func TestAVersionThatFailsItsSelfTestIsNotDownloadedAgain(t *testing.T) {
 version) echo "autodpi 99.0.0 (test)" ;;
 *) echo "error: sing-box refuses the configuration for the usual capture" >&2; exit 3 ;;
 esac`)
-	err := d.upd.install(context.Background(), false)
+	err := d.upd.install(context.Background())
 	if !errors.Is(err, update.ErrSelfTest) {
 		t.Fatalf("install: %v", err)
 	}
@@ -348,7 +348,7 @@ version) echo "autodpi 99.0.0 (test)" ;;
 *) echo "error: extract sing-box: no space left on device" >&2; exit 1 ;;
 esac`)
 	for try := 1; try < update.MaxTries; try++ {
-		err := d.upd.install(context.Background(), false)
+		err := d.upd.install(context.Background())
 		if err == nil || errors.Is(err, update.ErrSelfTest) {
 			t.Fatalf("try %d: %v", try, err)
 		}
@@ -362,7 +362,7 @@ esac`)
 			t.Fatalf("try %d: the reason is not shown: %+v", try, d.upd.status())
 		}
 	}
-	if err := d.upd.install(context.Background(), false); err == nil {
+	if err := d.upd.install(context.Background()); err == nil {
 		t.Fatal("the last try passed")
 	}
 	if st := d.upd.status(); !st.Failed || wanted(d) {
@@ -377,7 +377,7 @@ func TestAMissingDownloadIsFetchedAgain(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(d.p.Support, "update")); err != nil {
 		t.Fatal(err)
 	}
-	err := d.upd.install(context.Background(), false)
+	err := d.upd.install(context.Background())
 	if !errors.Is(err, update.ErrGone) || errors.Is(err, update.ErrSelfTest) {
 		t.Fatalf("install: %v", err)
 	}
@@ -386,24 +386,12 @@ func TestAMissingDownloadIsFetchedAgain(t *testing.T) {
 	}
 }
 
-// While one update waits for its verdict the service does not put another on
-// top of it by itself, and says why. The user's own "install now" does go
-// ahead: a newer release may be the cure for what keeps this one unconfirmed.
+// The user's "install now" goes ahead over an update that is still waiting
+// for its verdict: a newer release may be the cure for what keeps it so.
 func TestInstallingOverAnUnconfirmedUpdate(t *testing.T) {
 	d, _ := pendingRig(t)
 	stagedBinary(t, d, goodBinary)
-	if wanted(d) {
-		t.Fatal("a newer release is wanted while the last update is minutes old and unconfirmed")
-	}
-	err := d.upd.install(context.Background(), false)
-	if err == nil || !strings.Contains(err.Error(), "still being confirmed") || !strings.Contains(d.upd.status().Error, "still being confirmed") {
-		t.Fatalf("install by itself: err=%v status=%+v", err, d.upd.status())
-	}
-	if d.restart.Load() || pendingState(d).Pending.To != Version || d.upd.staged == nil {
-		t.Fatal("a refused install changed something")
-	}
-
-	if err := d.upd.install(context.Background(), true); err != nil {
+	if err := d.upd.install(context.Background()); err != nil {
 		t.Fatalf("install the user asked for: %v", err)
 	}
 	st := pendingState(d)
@@ -435,7 +423,7 @@ func TestAnOldUnconfirmedUpdateGivesWay(t *testing.T) {
 	if !wanted(d) {
 		t.Fatal("a newer release is still held back")
 	}
-	if err := d.upd.install(context.Background(), false); err != nil {
+	if err := d.upd.install(context.Background()); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 	if p := pendingState(d).Pending; p == nil || p.To != "99.0.0" {
@@ -449,7 +437,7 @@ func TestAnInstallThatFailsToSwapKeepsEverything(t *testing.T) {
 	d, _ := pendingRig(t)
 	stagedBinary(t, d, goodBinary)
 	d.p.Installed = filepath.Join(d.p.Support, "missing-dir", "autodpi") // nothing to move aside
-	err := d.upd.install(context.Background(), true)
+	err := d.upd.install(context.Background())
 	if err == nil || errors.Is(err, update.ErrSelfTest) {
 		t.Fatalf("install: %v", err)
 	}
@@ -525,7 +513,7 @@ esac`)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(300*time.Millisecond, cancel)
 	start := time.Now()
-	err := d.upd.install(ctx, false)
+	err := d.upd.install(ctx)
 	if err == nil || time.Since(start) > 10*time.Second {
 		t.Fatalf("install: %v after %v", err, time.Since(start))
 	}
@@ -564,7 +552,7 @@ func TestNothingIsInstalledWithoutBeingAskedFor(t *testing.T) {
 		t.Fatalf("the release is no longer on offer: %+v", st)
 	}
 	// Asked for, it goes in.
-	if err := d.upd.install(context.Background(), true); err != nil {
+	if err := d.upd.install(context.Background()); err != nil {
 		t.Fatalf("install when asked: %v", err)
 	}
 	if !d.restart.Load() || fileText(d.p.Installed) == before {

@@ -12,6 +12,7 @@ var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 
 	pRegisterClassEx     = user32.NewProc("RegisterClassExW")
 	pCreateWindowEx      = user32.NewProc("CreateWindowExW")
@@ -37,24 +38,30 @@ var (
 	pLoadCursor          = user32.NewProc("LoadCursorW")
 	pMessageBox          = user32.NewProc("MessageBoxW")
 	pDwmSetWindowAttr    = dwmapi.NewProc("DwmSetWindowAttribute")
+	pDwmExtendFrame      = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 	pAllowSetForeground  = user32.NewProc("AllowSetForegroundWindow")
 	pAdjustRect          = user32.NewProc("AdjustWindowRectEx")
 	pAdjustRectForDpi    = user32.NewProc("AdjustWindowRectExForDpi")
 	pCreateIconFromRes   = user32.NewProc("CreateIconFromResourceEx")
 	pDestroyIcon         = user32.NewProc("DestroyIcon")
 	pSendMessage         = user32.NewProc("SendMessageW")
+	pRegisterMessage     = user32.NewProc("RegisterWindowMessageW")
+	pGetStockObject      = gdi32.NewProc("GetStockObject")
 	pMoveMemory          = kernel32.NewProc("RtlMoveMemory")
 )
 
 const (
-	wmDestroy    = 0x0002
-	wmSize       = 0x0005
-	wmActivate   = 0x0006
-	wmClose      = 0x0010
-	wmSetIcon    = 0x0080
-	wmTimer      = 0x0113
-	wmDPIChanged = 0x02E0
-	wmApp        = 0x8000
+	wmDestroy       = 0x0002
+	wmSize          = 0x0005
+	wmActivate      = 0x0006
+	wmClose         = 0x0010
+	wmEndSession    = 0x0016
+	wmSettingChange = 0x001A
+	wmSetIcon       = 0x0080
+	wmNCCalcSize    = 0x0083
+	wmTimer         = 0x0113
+	wmDPIChanged    = 0x02E0
+	wmApp           = 0x8000
 
 	wsPopup        = 0x80000000
 	wsOverlapped   = 0x00000000
@@ -70,12 +77,14 @@ const (
 	swShow          = 5
 	swRestore       = 9
 	swpNoActive     = 0x0010
+	swpFrameChanged = 0x0020
 	swpNoZOrder     = 0x0004
 	iconSmall       = 0
 	iconBig         = 1
 	hwndTopmost     = ^uintptr(0) // (HWND)-1
 	monitorNear     = 2
 	idcArrow        = 32512
+	blackBrush      = 4
 	waInactive      = 0
 	mbOKCancel      = 0x00000001
 	mbIconInfo      = 0x00000040
@@ -90,6 +99,8 @@ const (
 	dwmCornerPrf    = 33          // DWMWA_WINDOW_CORNER_PREFERENCE (Windows 11)
 	dwmRound        = 2           // DWMWCP_ROUND
 	dwmDarkMode     = 20          // DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 20H1+)
+	dwmBackdrop     = 38          // DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2+)
+	dwmAcrylic      = 3           // DWMSBT_TRANSIENTWINDOW
 )
 
 // Messages the tray posts to the popup window.

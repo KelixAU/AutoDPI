@@ -54,6 +54,9 @@ func payload(name string) func() (io.ReadCloser, error) {
 // antivirus refuses it): sing-box is ready and the paths it returns are good.
 var ErrCiadpi = errors.New("ciadpi could not be put in place")
 
+// ErrSingBox is the same for sing-box; ciadpi was not looked at then.
+var ErrSingBox = errors.New("sing-box could not be put in place")
+
 var errNotEmbedded = errors.New("helper binaries are not embedded in this build")
 
 // Embedded reports whether this executable carries the helper binaries.
@@ -158,7 +161,7 @@ func Prepare(dir string) (Bins, error) {
 			if name == Ciadpi {
 				return out, fmt.Errorf("%w: %w", ErrCiadpi, err)
 			}
-			return Bins{}, fmt.Errorf("extract %s: %w", name, err)
+			return out, fmt.Errorf("%w: %w", ErrSingBox, err)
 		}
 	}
 	return out, nil
@@ -212,6 +215,15 @@ func ensure(dst string, open func() (io.ReadCloser, error), want string) error {
 			return nil
 		}
 		return os.Chmod(dst, execPerm)
+	}
+	// A run that was killed between here and the rename left its file, the
+	// size of a helper, for good. An hour old, it is nobody's work in hand.
+	if old, _ := filepath.Glob(filepath.Join(filepath.Dir(dst), ".extract-*")); len(old) > 0 {
+		for _, f := range old {
+			if fi, err := os.Lstat(f); err == nil && time.Since(fi.ModTime()) > time.Hour {
+				_ = os.Remove(f)
+			}
+		}
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".extract-*")
 	if err != nil {

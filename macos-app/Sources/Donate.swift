@@ -2,12 +2,13 @@ import SwiftUI
 import AppKit
 import CoreImage
 
-/// Where AutoDPI can be supported. The same three as internal/donate (Go);
+/// Where AutoDPI can be supported. The same as internal/donate (Go);
 /// a test there keeps them the same. An address not set yet says "Soon".
 enum Donate {
+    static let repo = "https://github.com/Shuushi0/AutoDPI"
     static let sponsors = "https://github.com/sponsors/Shuushi0"
-    static let btc = ""
-    static let usdt = ""
+    static let btc = "bc1q6pz0swjw3s9usvad8e5lc8vaqvecjf5lqltmxl"
+    static let usdt = "TQMT9wZdSivLBZ9Yp1K45c95um2bqSCBDS"
 
     struct Coin: Identifiable {
         let name: String
@@ -16,7 +17,7 @@ enum Donate {
     }
 
     static var coins: [Coin] {
-        [Coin(name: "Bitcoin (BTC)", address: btc),
+        [Coin(name: loc("BTC · Bitcoin ağı", "BTC · Bitcoin network"), address: btc),
          Coin(name: "USDT · TRON (TRC-20)", address: usdt)]
     }
 
@@ -58,18 +59,35 @@ struct CoffeePane: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button {
-                if let u = URL(string: Donate.sponsors) { NSWorkspace.shared.open(u) }
-            } label: {
-                Label(loc("GitHub Sponsors'ta destek ol", "Sponsor on GitHub"), systemImage: "heart.fill")
+            HStack(spacing: 8) {
+                Button {
+                    // Only the page: the card asks all the same, so a press
+                    // by mistake does not end it.
+                    if let u = URL(string: Donate.repo) { NSWorkspace.shared.open(u) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "star.fill").foregroundStyle(Color.orange)
+                        Text(loc("Yıldızla", "Star"))
+                    }
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 12).padding(.vertical, 7)
-                    .frame(maxWidth: .infinity)
-                    .foregroundStyle(Color.pink)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.pink.opacity(0.14)))
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.orange.opacity(0.16)))
+                }
+                .buttonStyle(.plain)
+                .help(loc("GitHub sayfası tarayıcıda açılır; sağ üstteki Star düğmesine basın", "The GitHub page opens in the browser; press Star at the top right"))
+                Button {
+                    if let u = URL(string: Donate.sponsors) { NSWorkspace.shared.open(u) }
+                } label: {
+                    Label(loc("GitHub Sponsors'ta destek ol", "Sponsor on GitHub"), systemImage: "heart.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .foregroundStyle(Color.pink)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.pink.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .help(loc("GitHub Sponsors sayfası tarayıcıda açılır", "The GitHub Sponsors page opens in the browser"))
             }
-            .buttonStyle(.plain)
-            .help(loc("GitHub Sponsors sayfası tarayıcıda açılır", "The GitHub Sponsors page opens in the browser"))
 
             let coins = Donate.coins
             VStack(spacing: 0) {

@@ -104,13 +104,47 @@ func TestHomeFoldersLoseTheUserName(t *testing.T) {
 		"log-file c:\\users\\mehmet\\Downloads\\deneme.log\n" +
 		"app /Users/ada/Applications/AutoDPI.app\n" +
 		"plain C:\\ProgramData\\AutoDPI\\config.json\n" +
-		`quoted path="C:\\Users\\Ayşe\\Downloads\\x\\deneme.log"` + "\n"
+		`quoted path="C:\\Users\\Ayşe\\Downloads\\x\\deneme.log"` + "\n" +
+		"apostrophe C:\\Users\\O'Brien\\AppData and 'C:\\Users\\ada' is kept apart\n" +
+		"slashes c:/users/ayşe/Downloads and c:/users/O'Brien/x and C:\\Users\\ayşe/Downloads\n"
 	want := "Service File Name:  C:\\Users\\<user>\\AppData\\Local\\sing-box\\WinDivert64.sys\n" +
 		"log-file c:\\users\\<user>\\Downloads\\deneme.log\n" +
 		"app /Users/<user>/Applications/AutoDPI.app\n" +
 		"plain C:\\ProgramData\\AutoDPI\\config.json\n" +
-		`quoted path="C:\\Users\\<user>\\Downloads\\x\\deneme.log"` + "\n"
+		`quoted path="C:\\Users\\<user>\\Downloads\\x\\deneme.log"` + "\n" +
+		"apostrophe C:\\Users\\<user>\\AppData and 'C:\\Users\\<user>' is kept apart\n" +
+		"slashes c:/users/<user>/Downloads and c:/users/<user>/x and C:\\Users\\<user>/Downloads\n"
 	if got := string(scrub([]byte(in))); got != want {
 		t.Fatalf("scrub:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A link where the report goes is replaced, not written through: under sudo
+// the folder is the user's and the writer is root.
+func TestTheReportIsNotWrittenThroughALink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in program is a shell script")
+	}
+	dir := t.TempDir()
+	self := filepath.Join(dir, "autodpi")
+	if err := os.WriteFile(self, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "somebody-elses")
+	if err := os.WriteFile(other, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "r.zip")
+	if err := os.Symlink(other, out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Write(context.Background(), out, self, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(other); string(b) != "keep" {
+		t.Fatalf("the link's target was overwritten (%d bytes)", len(b))
+	}
+	if fi, err := os.Lstat(out); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("the report is not a file of its own: %v, %v", fi, err)
 	}
 }

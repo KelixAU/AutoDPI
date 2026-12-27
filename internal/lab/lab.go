@@ -38,7 +38,7 @@ type variant struct {
 // Single techniques plus the production chain, so a result shows *which part*
 // of the chain does the work.
 var ciadpiVariants = []variant{
-	{"chain", config.DefaultCiadpiArgs},
+	{"chain", config.CiadpiArgs},
 	{"tlsrec", "-r 1+s"},
 	{"split", "--split 1+s"},
 	{"split-1", "--split 1"},
@@ -125,7 +125,11 @@ func Run(ctx context.Context, o Options) error {
 		if err != nil {
 			return err
 		}
-		args := append([]string{"-i", "127.0.0.1", "-p", strconv.Itoa(port)}, strings.Fields(v.args)...)
+		args := []string{"-i", "127.0.0.1", "-p", strconv.Itoa(port)}
+		if from, _ := netx.BindAddr(); from != "" { // as the service runs it
+			args = append(args, "-I", from)
+		}
+		args = append(args, strings.Fields(v.args)...)
 		p, err := supervise.Start(supervise.Spec{Name: "ciadpi-" + v.name, Path: o.Bins.Ciadpi, Args: args, Self: o.Self, HardKill: true})
 		if err != nil {
 			return err

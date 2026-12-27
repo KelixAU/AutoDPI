@@ -18,7 +18,7 @@ func TestDefaultIsValid(t *testing.T) {
 
 func TestLoadOverlaysDefaults(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.json")
-	if c, err := Load(p); err != nil || c.MaxConn != Default().MaxConn {
+	if c, err := Load(p); err != nil || c.RetestHours != Default().RetestHours {
 		t.Fatalf("missing file must yield defaults: %v", err)
 	}
 	if err := os.WriteFile(p, []byte(`{"engines":["ciadpi"],"hedge_ms":500}`), 0o600); err != nil {
@@ -28,7 +28,7 @@ func TestLoadOverlaysDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Engines) != 1 || c.HedgeMS != 500 || c.MaxConn != Default().MaxConn || !c.BlockQUIC {
+	if len(c.Engines) != 1 || c.HedgeMS != 500 || c.RetestHours != Default().RetestHours || !c.BlockQUIC {
 		t.Fatalf("overlay wrong: %+v", c)
 	}
 }
@@ -45,13 +45,11 @@ func TestValidateRejects(t *testing.T) {
 		"overflowing retest": func(c *Config) { c.RetestHours = 3_000_000 },
 		"huge retest":        func(c *Config) { c.RetestHours = 24*365 + 1 },
 		"huge hedge":         func(c *Config) { c.HedgeMS = 60_001 },
-		"huge max_conn":      func(c *Config) { c.MaxConn = MaxConnLimit + 1 },
 		"doh hostname":       func(c *Config) { c.DoHServers = []string{"dns.google"} },
 		"doh with port":      func(c *Config) { c.DoHServers = []string{"1.1.1.1:443"} },
 		"doh bracketed v6":   func(c *Config) { c.DoHServers = []string{"[2606:4700:4700::1111]"} },
 		"doh v6 zone":        func(c *Config) { c.DoHServers = []string{"fe80::1%en0"} },
 		"doh newline":        func(c *Config) { c.DoHServers = []string{"1.1.1.1\n"} },
-		"huge first byte":    func(c *Config) { c.FirstByteMS = 60_001 },
 		"doh with a path":    func(c *Config) { c.DoHServers = []string{"1.1.1.1/dns-query"} },
 		"blank doh":          func(c *Config) { c.DoHServers = []string{"1.1.1.1", " "} },
 	} {
@@ -89,7 +87,7 @@ func TestBrokenFileIsAnError(t *testing.T) {
 
 func TestValidateAcceptsUpperBounds(t *testing.T) {
 	c := Default()
-	c.RetestHours, c.HedgeMS, c.FirstByteMS = 24*365, 60_000, 60_000
+	c.RetestHours, c.HedgeMS = 24*365, 60_000
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -115,27 +113,23 @@ func TestIPv6DoHServerIsAccepted(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	c.MaxConn = MaxConnLimit
-	if err := c.Validate(); err != nil {
-		t.Fatalf("max_conn at the limit: %v", err)
-	}
 }
 
 // clean_days belonged to the retired persistent clean list. A config that
 // still has it loads, the value is ignored, and Load says so once.
 func TestRetiredCleanDaysIsIgnoredWithAWarning(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(p, []byte(`{"clean_days": 0, "max_conn": 99}`), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(`{"clean_days": 0, "hedge_ms": 99}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c, err := Load(p)
-	if err != nil || c.MaxConn != 99 {
+	if err != nil || c.HedgeMS != 99 {
 		t.Fatalf("Load: %+v, %v", c, err)
 	}
 	if len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], "clean_days") {
 		t.Fatalf("warnings = %v", c.Warnings)
 	}
-	if err := os.WriteFile(p, []byte(`{"max_conn": 99}`), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(`{"hedge_ms": 99}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if c, _ = Load(p); len(c.Warnings) != 0 {

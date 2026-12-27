@@ -3,7 +3,7 @@
 # embed them through internal/embedded/payload (see scripts/build.sh).
 #   sing-box: slim build from the official source (default), see
 #             scripts/build-singbox.sh: pinned through tools/singbox/go.mod and
-#             go.sum, only the build tags our configs need (~37 MB instead of
+#             go.sum, only the build tags our configs need (~19 MB instead of
 #             84 MB). Needs the Go toolchain and network access to the module
 #             proxy (checked against go.sum / sum.golang.org).
 #             SINGBOX_SOURCE=release falls back to the official release binary
@@ -14,8 +14,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SB_VERSION=1.14.4 # also the sing-box requirement in tools/singbox/go.mod
-SB_SHA256=0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838 # darwin-arm64 tarball
+SB_VERSION=1.14.9 # also the sing-box requirement in tools/singbox/go.mod
+SB_SHA256=eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5 # darwin-arm64 tarball
 SB_URL="https://github.com/SagerNet/sing-box/releases/download/v$SB_VERSION/sing-box-$SB_VERSION-darwin-arm64.tar.gz"
 
 tmp=$(mktemp -d)
@@ -24,7 +24,7 @@ case "${SINGBOX_SOURCE:-slim}" in
 slim)
     pinned=$(cd tools/singbox && go list -m -f '{{.Version}}' github.com/sagernet/sing-box)
     [ "$pinned" = "v$SB_VERSION" ] || { echo "tools/singbox pins $pinned, this script says v$SB_VERSION" >&2; exit 1; }
-    scripts/build-singbox.sh darwin arm64 "$tmp/sing-box"
+    SB_TEST=1 scripts/build-singbox.sh darwin arm64 "$tmp/sing-box"
     install -m 755 "$tmp/sing-box" bin/sing-box
     ;;
 release)

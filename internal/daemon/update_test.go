@@ -73,6 +73,10 @@ func TestUpdateCheckAndSkip(t *testing.T) {
 	if u := newUpdater(d); !u.status().Skipped {
 		t.Fatal("the skipped version was forgotten")
 	}
+	// Asked for by hand it is offered again: no window has another way to it.
+	if m, _ = call(t, d, ipc.Request{Cmd: "update", Action: "check"}); m["latest"] != "99.0.0" || m["skipped"] == true {
+		t.Fatalf("a check by hand leaves the version skipped: %v", m)
+	}
 	if _, err := call(t, d, ipc.Request{Cmd: "update", Action: "nope"}); err == nil {
 		t.Fatal("an unknown action went through")
 	}

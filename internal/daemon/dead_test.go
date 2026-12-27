@@ -19,11 +19,46 @@ import (
 // it: on a network switch the capture stops after the network change was handled.
 func TestStoppingTheCaptureForgetsRememberedDestinations(t *testing.T) {
 	d, _ := rig(t, Options{})
+	rememberOne(t, d)
+	d.mu.Lock()
+	d.sbStop = func() {}
+	d.mu.Unlock()
+	d.stopSingBox()
+	if n := d.obs.DeadLen(); n != 0 {
+		t.Fatalf("DeadLen = %d after the capture stopped", n)
+	}
+}
+
+// While WARP is disconnected its engine is not offered, and a site that only
+// WARP opens is turned away by all the others and set aside. Connecting WARP
+// is what the user does next: the site must open then, not ten minutes later.
+func TestWarpComingBackForgetsRememberedDestinations(t *testing.T) {
+	answers, listens := warpAnswers, warpListens
+	t.Cleanup(func() { warpAnswers, warpListens = answers, listens })
+	warpAnswers = func(context.Context, int) bool { return true }
+	warpListens = func(context.Context, int) bool { return true }
+	d, _ := rig(t, Options{})
+	d.warpProxy = true
+	d.warpOut.Store(true)
+	rememberOne(t, d)
+	d.watchWarp(context.Background())
+	if d.warpOut.Load() {
+		t.Fatal("WARP's proxy was not found")
+	}
+	if n := d.obs.DeadLen(); n != 0 {
+		t.Fatalf("DeadLen = %d after WARP came back", n)
+	}
+}
+
+// rememberOne gives d an observer that has set one destination aside: every
+// engine reached it and the server closed on the ClientHello.
+func rememberOne(t *testing.T, d *Daemon) {
+	t.Helper()
 	srv, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	t.Cleanup(func() { srv.Close() })
 	go func() {
 		for {
 			c, err := srv.Accept()
@@ -42,7 +77,7 @@ func TestStoppingTheCaptureForgetsRememberedDestinations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	t.Cleanup(eng.Close)
 
 	d.obs = observer.New(observer.Options{
 		Engines:        func() []observer.Engine { return []observer.Engine{{Name: "tlsrec", Addr: eng.Addr()}} },
@@ -59,7 +94,7 @@ func TestStoppingTheCaptureForgetsRememberedDestinations(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _ = d.obs.Serve(ln) }()
-	defer d.obs.Close()
+	t.Cleanup(d.obs.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -73,12 +108,4 @@ func TestStoppingTheCaptureForgetsRememberedDestinations(t *testing.T) {
 		t.Fatal("a rejecting server opened")
 	}
 	waitFor(t, "the destination to be remembered", func() bool { return d.obs.DeadLen() == 1 })
-
-	d.mu.Lock()
-	d.sbStop = func() {}
-	d.mu.Unlock()
-	d.stopSingBox()
-	if n := d.obs.DeadLen(); n != 0 {
-		t.Fatalf("DeadLen = %d after the capture stopped", n)
-	}
 }

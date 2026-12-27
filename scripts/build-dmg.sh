@@ -114,6 +114,28 @@ fi
 # Finder writes .DS_Store a moment after the window closes.
 for _ in $(seq 1 20); do [ -s "$MNT/.DS_Store" ] && break; sleep 0.5; done
 [ -s "$MNT/.DS_Store" ] || { echo "Finder wrote no .DS_Store: the window would open without its look" >&2; exit 1; }
+# With the look, Finder stores where the image file lay and which disk this Mac
+# starts from: the disk's identifier and the builder's own folder under
+# /var/folders went out with every image. Zeros of the same length instead;
+# on another Mac neither names anything (the picture is found on the image).
+disk=$(diskutil info -plist "$(df "$WORK" | awk 'NR == 2 { print $1 }')" | plutil -extract VolumeUUID raw -)
+traces=("$disk")
+for part in $(tr '/' ' ' <<<"$WORK"); do
+    case $part in private | var | folders | tmp | ? | ??) ;; *) traces+=("$part") ;; esac
+done
+# The day this Mac's system was installed, to the second, lies beside them.
+perl -e '
+    open my $f, "+<:raw", shift or die $!;
+    my $day = pack "d>", shift() - 978307200;
+    local $/;
+    my $b = <$f>;
+    for my $w (@ARGV) { $b =~ s/\Q$w\E/"0" x length $w/gie }
+    $b =~ s/\Q$day\E/"\0" x 8/ge;
+    seek $f, 0, 0;
+    print $f $b' "$MNT/.DS_Store" "$(/usr/bin/stat -f %B /)" "${traces[@]}"
+for t in "${traces[@]}"; do
+    ! LC_ALL=C grep -aqiF "$t" "$MNT/.DS_Store" || { echo "the window's look still names this Mac ($t)" >&2; exit 1; }
+done
 chmod -Rf go-w "$MNT" || true
 sync
 hdiutil detach -quiet "$MNT" || hdiutil detach -quiet -force "$MNT"

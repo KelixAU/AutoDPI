@@ -428,22 +428,6 @@ func TestJudgeStopsWithItsContext(t *testing.T) {
 	}
 }
 
-// No goroutine, no timer: a Suspect leaves nothing running behind it.
-func TestJudgeLeavesNoBackgroundWork(t *testing.T) {
-	d, f := rig(t, Options{})
-	engage(t, d, f)
-	scriptedChecks(f, verdict.Suspect)
-	d.judge(context.Background(), candidate{host: "a.example.net", ip: netip.MustParseAddr("203.0.113.9")})
-	if _, ok := d.st.Match("asn:15897", "a.example.net"); ok {
-		t.Fatal("listed on one Suspect")
-	}
-	for _, j := range d.journal {
-		if j.Kind == "recheck" {
-			t.Fatalf("a deferred re-check was scheduled: %+v", j)
-		}
-	}
-}
-
 // The journal holds failed and repaired connections, list changes and service
 // state only: verdicts, suspects and confirmations go to the log file.
 func TestJournalHoldsOnlyListChangesFromJudgeAndRetest(t *testing.T) {

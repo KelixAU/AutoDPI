@@ -108,7 +108,7 @@ func TestPersistenceAndCorruption(t *testing.T) {
 	if err != nil || len(s3.Networks()) != 0 {
 		t.Fatalf("corrupt file should yield empty store, err=%v", err)
 	}
-	if m, _ := filepath.Glob(p + ".corrupt-*"); len(m) != 1 {
+	if m, _ := filepath.Glob(p + ".corrupt-*"); len(m) != 1 || s3.SetAside() != m[0] {
 		t.Fatal("corrupt file was not moved aside")
 	}
 }
@@ -261,6 +261,34 @@ func TestOpenToleratesNullMembers(t *testing.T) {
 	_ = s.ByEngine("asn:2", []string{"tlsrec"}, "tlsrec")
 }
 
+// An entry whose name is empty or no name at all went into the rule-set as it
+// was, and sing-box refuses a config with an empty domain_suffix item: the
+// capture never came up again.
+func TestOpenDropsEntriesWithoutAName(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	raw := `{"version":2,"networks":{"asn:2":{"entries":{
+		"":{"domain":"","source":"auto"},
+		"x":{"domain":"not a name","source":"manual"},
+		"discord.com":{"source":"auto"},
+		"Discord.com":{"domain":"Discord.com","engine":"ciadpi","source":"auto"},
+		"Github.com":{"domain":"github.com","source":"auto"},
+		"roblox.com":{"domain":"roblox.com","source":"auto"}}}}}`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The entry filed under a name that is none does not take the place of
+	// the one that is in order (discord.com stays on the default engine), and
+	// takes its own name's place where that is free (github.com).
+	sets := s.ByEngine("asn:2", []string{"tlsrec", "ciadpi"}, "tlsrec")
+	if got := sets["tlsrec"]; !slices.Equal(got, []string{"discord.com", "github.com", "roblox.com"}) || len(sets["ciadpi"]) != 0 {
+		t.Fatalf("rule-sets = %q", sets)
+	}
+}
+
 // ---- version 1 -> 2 ------------------------------------------------------------
 
 const v1State = `{
@@ -393,16 +421,18 @@ func TestPruneEmptyDropsOnlyEmptyProvisional(t *testing.T) {
 	_, _ = s.Touch("gw:empty", "")
 	_, _ = s.Touch("gw:full", "")
 	_, _ = s.Add("gw:full", Entry{Domain: "a.example.net", Source: SourceAuto})
+	_, _ = s.Touch("gw:?1", "") // no attachment has this key again
+	_, _ = s.Add("gw:?1", Entry{Domain: "a.example.net", Source: SourceAuto})
 	_, _ = s.Touch("asn:1", "AS1")
 	n, err := s.PruneEmpty()
-	if err != nil || n != 1 {
-		t.Fatalf("pruned %d, %v; want 1", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("pruned %d, %v; want 2", n, err)
 	}
 	keys := map[string]bool{}
 	for _, nw := range s.Networks() {
 		keys[nw.Key] = true
 	}
-	if keys["gw:empty"] || !keys["gw:full"] || !keys["asn:1"] {
+	if keys["gw:empty"] || keys["gw:?1"] || !keys["gw:full"] || !keys["asn:1"] {
 		t.Fatalf("networks after prune: %v", keys)
 	}
 }

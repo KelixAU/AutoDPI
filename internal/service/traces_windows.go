@@ -69,6 +69,7 @@ var cacheTraces = append([]trace{
 var allTraces = append([]trace{
 	{path: userFolder, lock: "WebView2/" + browserLock},
 	{path: userTemp + brokenConfigs},
+	{path: userTemp + brokenConfigsNew},
 }, tempTraces(userTemp)...)
 
 // driverTraces are the packet driver sing-box unpacked (tlsspoof's decoys),
@@ -110,7 +111,7 @@ func removeUserTraces(p paths.Set, everything bool) {
 func removeOwnTemp(everything bool) {
 	traces := tempTraces("")
 	if everything {
-		traces = append(traces, trace{path: brokenConfigs})
+		traces = append(traces, trace{path: brokenConfigs}, trace{path: brokenConfigsNew})
 	}
 	removeTraces(os.TempDir(), traces)
 }

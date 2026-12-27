@@ -1,10 +1,11 @@
 // Command sing-box is AutoDPI's build of sing-box: the engine as a library,
 // with the changes in patches/ (see scripts/build-singbox.sh) and only what
-// the daemon's configuration uses registered (see internal/singbox): the tun, mixed, socks and direct inbounds, the direct and
-// socks outbounds, the WireGuard endpoint and the plain, TLS and HTTPS DNS
-// transports. The stock command registers every protocol and service, and the
-// linker then keeps all of them and their dependencies; here they are never
-// referenced, so they are not in the binary.
+// the daemon's configuration uses registered (see internal/singbox): the tun,
+// mixed, socks and direct inbounds, the direct and socks outbounds, no
+// endpoint, and the UDP, TCP, TLS, HTTPS, hosts and local DNS servers. The
+// stock command registers every protocol and service, and the linker then
+// keeps all of them and their dependencies; here they are never referenced,
+// so they are not in the binary.
 //
 // It takes the commands the daemon, doctor and the tests run:
 //
@@ -42,7 +43,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/socks"
 	"github.com/sagernet/sing-box/protocol/tun"
-	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -114,7 +114,7 @@ func printVersion() {
 			}
 		}
 	}
-	out += "Build: AutoDPI (tun, mixed, socks, direct, wireguard)\n"
+	out += "Build: AutoDPI (tun, mixed, socks, direct)\n"
 	if patches != "" {
 		out += "Patches: " + patches + "\n"
 	}
@@ -133,9 +133,6 @@ func registries(ctx context.Context) context.Context {
 	direct.RegisterOutbound(out)
 	socks.RegisterOutbound(out)
 
-	ep := endpoint.NewRegistry()
-	wireguard.RegisterEndpoint(ep)
-
 	servers := dns.NewTransportRegistry()
 	transport.RegisterUDP(servers)
 	transport.RegisterTCP(servers)
@@ -144,7 +141,7 @@ func registries(ctx context.Context) context.Context {
 	hosts.RegisterTransport(servers)
 	local.RegisterTransport(servers)
 
-	return box.Context(ctx, in, out, ep, servers, boxservice.NewRegistry(), certificate.NewRegistry())
+	return box.Context(ctx, in, out, endpoint.NewRegistry(), servers, boxservice.NewRegistry(), certificate.NewRegistry())
 }
 
 func create(path string, disableColor bool) (*box.Box, context.CancelFunc, error) {

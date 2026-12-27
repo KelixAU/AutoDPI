@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"testing"
 	"time"
 
 	"github.com/Shuushi0/AutoDPI/internal/dohtest"
+	"github.com/Shuushi0/AutoDPI/internal/netid"
 	"github.com/Shuushi0/AutoDPI/internal/netx"
 )
 
@@ -187,6 +189,32 @@ func TestADeadLineIsLetGoWithinTwoMinutes(t *testing.T) {
 		}
 		if d.running() || now > 2*time.Minute {
 			t.Errorf("servers=%d: the capture was still held at %v (running %v)", servers, now, d.running())
+		}
+	}
+}
+
+// The network before may be up still, and a connection opened over it works:
+// the cable was named after the Wi-Fi's provider, and kept its list.
+func TestAMoveAsksOverTheNewLine(t *testing.T) {
+	d, _ := rig(t, Options{})
+	d.doh, d.healthDoH = slowResolver(t, 0), slowResolver(t, 0)
+	for name, c := range map[string]*netx.DoH{"lookups": d.doh, "health checks": d.healthDoH} {
+		ask := func() (reused bool) {
+			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }})
+			for try := 0; ; try++ {
+				if _, err := c.LookupIPv4(ctx, "example.com"); err == nil {
+					return reused
+				} else if try == 5 {
+					t.Fatal(err)
+				}
+			}
+		}
+		if ask(); !ask() {
+			t.Fatalf("%s: no connection is kept, this proves nothing", name)
+		}
+		d.onNetChange(netid.Info{Key: "asn:1", Online: true}, netid.Info{Key: "gw:b", GatewayKey: "gw:b", Provisional: true, Online: true})
+		if ask() {
+			t.Errorf("%s go on over the network before", name)
 		}
 	}
 }

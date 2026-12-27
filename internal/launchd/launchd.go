@@ -21,6 +21,7 @@ import (
 	"github.com/Shuushi0/AutoDPI/internal/paths"
 	"github.com/Shuushi0/AutoDPI/internal/sysdns"
 	"github.com/Shuushi0/AutoDPI/internal/update"
+	"github.com/Shuushi0/AutoDPI/internal/warp"
 )
 
 // xmlText escapes s for the text of a plist <string>: only & < > need it.
@@ -196,8 +197,8 @@ func Install(p paths.Set, self string) error {
 	}
 	if berr != nil {
 		err, out := berr, out
-		return fmt.Errorf(i18n.T("servis launchd'ye yüklenemedi (%v: %s). Dosyalar yerinde; aynı komutu yeniden çalıştırın, olmazsa bilgisayarı yeniden başlatıp bir daha deneyin",
-			"the service could not be loaded into launchd (%v: %s). The files are in place; run the same command again, and if that fails restart the computer and try once more"), err, out)
+		return fmt.Errorf(i18n.T("servis launchd'ye yüklenemedi (%v: %s). Dosyalar yerinde; yeniden deneyin, olmazsa bilgisayarı yeniden başlatıp bir daha deneyin",
+			"the service could not be loaded into launchd (%v: %s). The files are in place; try again, and if that fails restart the computer and try once more"), err, out)
 	}
 	// RunAtLoad already started it; kickstart without -k only starts a job
 	// that is not running (with -k it killed the fresh instance and the
@@ -240,6 +241,8 @@ func removeInstalled(p paths.Set, purge bool) error {
 	// The daemon restores the resolver when it stops; this covers one that
 	// died holding it.
 	_ = (&sysdns.Manager{File: p.DNSSaved}).Release()
+	// A WARP client AutoDPI put in proxy mode goes back to its own mode.
+	warp.Forget(p.Config, i18n.T)
 	_ = os.Remove(paths.Plist)
 	if dst, err := os.Readlink(paths.Link); err == nil && dst == p.Installed {
 		_ = os.Remove(paths.Link)

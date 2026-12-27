@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,10 +57,14 @@ func TestTheDaemonWritesThePinnedConfiguration(t *testing.T) {
 // file can change in what startSingBox passes.
 func TestTheUsersSettingsReachSingBox(t *testing.T) {
 	d, f := rig(t, Options{})
-	d.cfg.BlockQUIC, d.cfg.IPv4Only = false, false
+	d.cfg.BlockQUIC = false
 	d.cfg.SpoofSNI = "www.example.org"
 	d.cfg.DoHServers = []string{"9.9.9.9"}
 	d.cfg.LocalDomains = []string{"company.example"}
+	d.cfg.DirectDomains = []string{"bank.example.com"}
+	old := warpListens
+	t.Cleanup(func() { warpListens = old })
+	d.warpProxy, warpListens = true, func(context.Context, int) bool { return true }
 	d.engines = []singbox.Engine{{Name: "tlsspoof", Kind: singbox.TLSSpoof, Port: 21083}, {Name: "ciadpi", Kind: singbox.Socks, Port: 21082}}
 	f.set(func(f *fakeSys) { f.net.Gateway = "10.0.0.1" })
 	pass(t, d)
@@ -68,12 +73,15 @@ func TestTheUsersSettingsReachSingBox(t *testing.T) {
 		t.Fatal(err)
 	}
 	for what, has := range map[string]bool{
-		`"tls_spoof": "www.example.org"`:       true,
-		`"server": "9.9.9.9"`:                  true,
-		`"server": "1.1.1.1"`:                  false,
-		`"company.example"`:                    true,
+		`"tls_spoof": "www.example.org"`: true,
+		`"server": "9.9.9.9"`:            true,
+		`"server": "1.1.1.1"`:            false,
+		`"company.example"`:              true,
+		// WARP's own tunnel, told by its name: a rule that names its process
+		// has sing-box copy the socket table for every connection.
+		`"cloudflareclient.com",` + "\n          \"bank.example.com\"": true,
+		`"process_name"`:                       false,
 		`"server": "10.0.0.1"`:                 true,
-		`"strategy": "ipv4_only"`:              false,
 		`"action": "reject"`:                   true, // the engines' own reject of private addresses
 		`"network": [` + "\n          \"udp\"": true,
 	} {

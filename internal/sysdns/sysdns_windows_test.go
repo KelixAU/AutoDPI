@@ -14,7 +14,8 @@ func TestWindowsTakeRelease(t *testing.T) {
 	if err := m.Release(); err != nil || m.Holding() || flushes != 2 {
 		t.Fatalf("release: err=%v holding=%v flushes=%d", err, m.Holding(), flushes)
 	}
-	if err := m.Release(); err != nil || flushes != 2 {
-		t.Fatalf("second release must be a no-op: err=%v flushes=%d", err, flushes)
+	// A capture that went before Take has answered names all the same.
+	if err := m.Release(); err != nil || flushes != 3 {
+		t.Fatalf("release without take: err=%v flushes=%d", err, flushes)
 	}
 }

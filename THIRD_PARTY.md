@@ -7,15 +7,15 @@ The release archives contain the programs below; each part keeps its own license
 
 | Program | Third-party parts |
 |---|---|
-| `autodpi` (macOS), `autodpi.exe` (Windows) | the Go standard library and runtime; golang.org/x/net, and on Windows golang.org/x/sys; embedded helpers: sing-box and byedpi's `ciadpi` (both below) |
-| `autodpi-tray.exe` (Windows tray app) | the Go standard library and runtime; golang.org/x/sys; fyne.io/systray (which links github.com/godbus/dbus/v5); go-webview2 with go-winloader and Microsoft's WebView2Loader.dll |
+| `autodpi` (macOS), `autodpi.exe` (Windows) | the Go standard library and runtime; golang.org/x/net and golang.org/x/sys; embedded helpers: sing-box and byedpi's `ciadpi` (both below) |
+| `autodpi-tray.exe` (Windows tray app) | the Go standard library and runtime; golang.org/x/net and golang.org/x/sys; fyne.io/systray (which links github.com/godbus/dbus/v5); go-webview2 with go-winloader and Microsoft's WebView2Loader.dll |
 | `AutoDPI.app` (macOS menu bar app) | none: Swift and the system frameworks only |
 
 | Component | Version | License | Source |
 |---|---|---|---|
 | [Go](https://go.dev) standard library and runtime | 1.27.5 | BSD-3-Clause (text below) | the Go distribution |
 | golang.org/x/net, golang.org/x/sys | v0.64.0, v0.50.0 | BSD-3-Clause (the Go text below) | `go.mod` |
-| [sing-box](https://github.com/SagerNet/sing-box) | 1.14.4 | GPL-3.0-or-later, with the upstream clause that derivative works may not use its name | built from source by `scripts/build-singbox.sh` with `tools/singbox/` (pinned in `go.mod`/`go.sum`); its own dependencies are listed below |
+| [sing-box](https://github.com/SagerNet/sing-box) | 1.14.9 | GPL-3.0-or-later, with the upstream clause that derivative works may not use its name | built from source by `scripts/build-singbox.sh` with `tools/singbox/` (pinned in `go.mod`/`go.sum`) and AutoDPI's changes (`tools/singbox/patches`); its own dependencies are listed below |
 | [byedpi](https://github.com/hufrea/byedpi) (`ciadpi`) | 0.17.3 | MIT (text below) | built from the upstream source by `scripts/build-byedpi.sh` with AutoDPI's changes (`tools/byedpi/patches`), for macOS and Windows |
 | [fyne.io/systray](https://github.com/fyne-io/systray) (Windows tray app only) | v1.12.2 | Apache-2.0 (text below) | `go.mod` |
 | [godbus/dbus](https://github.com/godbus/dbus) (Windows tray app only, through systray) | v5.1.0 | BSD-2-Clause (text below) | `go.mod` |
@@ -28,11 +28,11 @@ source is this repository plus the pinned upstream sources named here.
 
 ## Inside the sing-box binaries
 
-sing-box is a Go program. The build here is `tools/singbox/main.go`: the sing-box source with AutoDPI's
-changes (`tools/singbox/patches`), used as a library, with only the protocols AutoDPI configures
-registered, so the rest of sing-box is not in the binary. It links the modules below (versions as pinned
-in `tools/singbox/go.sum`; a few are newer than sing-box 1.14.4 itself asks for, where the older version
-has a published vulnerability). Each module's license text is in its source at that version.
+sing-box is a Go program. The build here is `tools/singbox/main.go`: the sing-box source, and that of its
+TUN library sing-tun, with AutoDPI's changes (`tools/singbox/patches`), used as a library, with only the protocols AutoDPI configures
+registered, so the rest of sing-box is not in the binary. It links the modules below (versions as
+pinned in `tools/singbox/go.sum`; a few are newer than sing-box 1.14.9 itself asks for, where the older
+version has a published vulnerability). Each module's license text is in its source at that version.
 
 On Windows, sing-box.exe also carries **wintun.dll 0.14.1** (Wintun, Copyright © 2018-2021 WireGuard
 LLC), embedded by sing-tun and extracted at run time to create the TUN adapter. The prebuilt Wintun DLL
@@ -47,8 +47,8 @@ together with the GPL v3 in `LICENSE`).
 | Module | Version | License |
 |---|---|---|
 | github.com/database64128/netx-go (macOS only) | v0.1.1 | BSD-3-Clause |
-| github.com/database64128/tfo-go/v2 | v2.3.2 | MIT |
-| github.com/fsnotify/fsnotify | v1.9.0 | BSD-3-Clause |
+| github.com/database64128/tfo-go/v2 | v2.4.2 | MIT |
+| github.com/fsnotify/fsnotify (Windows only) | v1.10.1 | BSD-3-Clause |
 | github.com/go-chi/chi/v5 | v5.5.0 | MIT |
 | github.com/go-ole/go-ole (Windows only) | v1.3.0 | MIT |
 | github.com/gofrs/uuid/v5 | v5.5.1 | MIT |
@@ -56,16 +56,15 @@ together with the GPL v3 in `LICENSE`).
 | github.com/hashicorp/yamux | v0.1.2 | MPL-2.0 |
 | github.com/logrusorgru/aurora | v2.0.3+incompatible | Unlicense |
 | github.com/miekg/dns | v1.1.72 | BSD-3-Clause |
-| github.com/sagernet/bbolt | v0.0.0-20260915102804-500ee1e84832 | MIT |
-| github.com/sagernet/fswatch | v0.1.2 | GPL-3.0 |
+| github.com/sagernet/bbolt | v0.0.0-20261124060517-2ab7bd6d2bff | MIT |
+| github.com/sagernet/fswatch | v0.1.3-0.20261206004412-0f3da2cc8c36 | GPL-3.0 |
 | github.com/sagernet/gvisor | v0.0.0-20260727.0-sing-box-mod.1 | Apache-2.0 |
-| github.com/sagernet/sing | v0.9.7-0.20261023115459-5dc452e537bf | GPL-3.0 |
-| github.com/sagernet/sing-mux | v0.3.10-0.20260929204512-caf09fe32475 | GPL-3.0 |
-| github.com/sagernet/sing-snell | v0.0.0-20260904135315-bc5a12ac736f | GPL-3.0 |
-| github.com/sagernet/sing-tun | v0.9.7-0.20261023115432-040db71fcd33 | GPL-3.0 |
-| github.com/sagernet/sing-vmess | v0.2.9-0.20261019223527-a0c58542bd9d | GPL-3.0 |
+| github.com/sagernet/sing | v0.9.7-0.20261206004712-46da6330808e | GPL-3.0 |
+| github.com/sagernet/sing-mux | v0.3.10-0.20261130041420-bc4e03cf6f04 | GPL-3.0 |
+| github.com/sagernet/sing-snell | v0.0.0-20261130040758-408285b2f496 | GPL-3.0 |
+| github.com/sagernet/sing-tun | v0.9.7-0.20261210153310-9920e8469dfc | GPL-3.0 |
+| github.com/sagernet/sing-vmess | v0.2.9-0.20261130040717-f97239c0f17e | GPL-3.0 |
 | github.com/sagernet/smux | v1.5.50-sing-box-mod.1 | MIT |
-| github.com/sagernet/wireguard-go | v0.0.8-0.20261022215841-e4d85ef2ed38 | MIT |
 | github.com/vishvananda/netns | v0.0.5 | Apache-2.0 |
 | go.uber.org/multierr | v1.11.0 | MIT |
 | go.uber.org/zap | v1.27.1 | MIT |
@@ -78,7 +77,6 @@ together with the GPL v3 in `LICENSE`).
 | golang.org/x/sys | v0.50.0 | BSD-3-Clause |
 | golang.org/x/text | v0.44.0 | BSD-3-Clause |
 | golang.org/x/time | v0.15.0 | BSD-3-Clause |
-| golang.zx2c4.com/wintun (Windows only) | v0.0.0-20230126152724-0fa3db229ce2 | MIT |
 
 ## Go license (BSD-3-Clause)
 

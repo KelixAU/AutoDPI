@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Shuushi0/AutoDPI/internal/domain"
 	"github.com/Shuushi0/AutoDPI/internal/i18n"
 )
 
@@ -208,9 +207,28 @@ func Evaluate(f Facts, watched []string) []Finding {
 			Detail: i18n.T("Çoğunlukla Windows internet paylaşımı veya sanal makine ağıdır.", "Usually Windows internet sharing or a virtual machine network.")})
 	}
 
+	// A set walked by the entry's parents, not every watched name per entry:
+	// an ad-blocking hosts file has 150 000 lines, and with 300 names on the
+	// list that took 0.8 s of CPU at every audit.
+	watch := make(map[string]bool, len(watched))
+	for _, w := range watched {
+		watch[w] = true
+	}
+	covered := func(name string) bool {
+		for {
+			if watch[name] {
+				return true
+			}
+			_, parent, ok := strings.Cut(name, ".")
+			if !ok {
+				return false
+			}
+			name = parent
+		}
+	}
 	var pinned, other []string
 	for _, h := range f.Hosts {
-		if slices.ContainsFunc(watched, func(w string) bool { return domain.Covers(w, h.Name) }) {
+		if covered(h.Name) {
 			pinned = append(pinned, h.Name+" → "+h.IP)
 		} else {
 			other = append(other, h.Name)

@@ -4,7 +4,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -121,17 +120,16 @@ func TestReadingTheAnswer(t *testing.T) {
 	const gone = "Remove the Service Too"
 	for _, c := range []struct {
 		out          string
-		err          error
 		remove, said bool
 	}{
-		{"button returned:Remove the Service Too, gave up:false\n", nil, true, true},
-		{"button returned:Keep the Service, gave up:false\n", nil, false, true},
-		{"button returned:, gave up:true\n", nil, false, false},
-		{"0:120: execution error: User canceled. (-128)\n", errors.New("exit status 1"), false, true},
-		{"Could not connect to the window server\n", errors.New("exit status 1"), false, false},
-		{"", errors.New("signal: killed"), false, false},
+		{"button returned:Remove the Service Too, gave up:false\n", true, true},
+		{"button returned:Keep the Service, gave up:false\n", false, true},
+		{"button returned:, gave up:true\n", false, false},
+		{"0:120: execution error: User canceled. (-128)\n", false, true},
+		{"Could not connect to the window server\n", false, false},
+		{"", false, false},
 	} {
-		if remove, said := readAnswer(c.out, c.err, gone); remove != c.remove || said != c.said {
+		if remove, said := readAnswer(c.out, gone); remove != c.remove || said != c.said {
 			t.Errorf("%q: remove %v said %v, want %v %v", c.out, remove, said, c.remove, c.said)
 		}
 	}

@@ -24,11 +24,7 @@
 # Build tags (SB_TAGS overrides this list):
 #   with_gvisor     the TUN stack. Our TUN inbound names `stack: mixed`
 #                   (system TCP + gVisor UDP), which needs gVisor built in
-#                   (+4 MB). WireGuard's userspace netstack needs it as well.
-#   with_wireguard  kept as the official build has it. In sing-box 1.14 the
-#                   tag is read only by sing-box's own include/ package, which
-#                   this build does not use: the `warp` engine's WireGuard
-#                   endpoint is registered in main.go either way.
+#                   (+4 MB).
 # Not needed by any config internal/singbox generates, so left out:
 #   with_quic (QUIC/HTTP3 transports; our DoH is HTTP/2), with_utls, with_dhcp,
 #   with_acme, with_clash_api, with_tailscale, with_cloudflared, with_openvpn,
@@ -44,7 +40,7 @@ GOOS_=${1:?usage: build-singbox.sh <goos> <goarch> <output>}
 GOARCH_=${2:?usage: build-singbox.sh <goos> <goarch> <output>}
 OUT=${3:?usage: build-singbox.sh <goos> <goarch> <output>}
 case $OUT in /*) ;; *) OUT=$PWD/$OUT ;; esac
-TAGS=${SB_TAGS-with_gvisor,with_wireguard}
+TAGS=${SB_TAGS-with_gvisor}
 
 command -v go >/dev/null || { echo "go is required to build sing-box (or use SINGBOX_SOURCE=release)" >&2; exit 1; }
 cd tools/singbox
@@ -63,11 +59,12 @@ export GOENV=off GOFIPS140=off GOEXPERIMENT= GOAMD64=v1 GOARM64=v8.0
 ! grep -Eq '^[[:space:]]*replace[[:space:](]' go.mod || { echo "tools/singbox/go.mod has a replace line: not building" >&2; exit 1; }
 go mod verify >&2
 
-# AutoDPI's own changes to sing-box are the files in patches/, each one
-# explained at its top. The build runs in a copy of this folder whose vendor/
-# holds the sources `go mod verify` has just checked, with the patches applied
-# there: the modules stay the pinned ones (no replace line, nothing read from
-# anywhere else), and a patch that no longer applies stops the build.
+# AutoDPI's own changes to sing-box are the files in patches/, those to its TUN
+# library the ones in patches/sing-tun/, each one explained at its top. The
+# build runs in a copy of this folder whose vendor/ holds the sources
+# `go mod verify` has just checked, with the patches applied there: the modules
+# stay the pinned ones (no replace line, nothing read from anywhere else), and
+# a patch that no longer applies stops the build.
 # `sing-box version` names them (Patches:).
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -76,12 +73,21 @@ here=$PWD
 cd "$work"
 go mod vendor
 patched=""
-for p in "$here"/patches/*.patch; do
+for p in "$here"/patches/*.patch "$here"/patches/sing-tun/*.patch; do
     [ -e "$p" ] || continue
-    git apply --directory=vendor/github.com/sagernet/sing-box --exclude='*_test.go' "$p" ||
+    module=sing-box
+    case $p in */sing-tun/*) module=sing-tun ;; esac
+    git apply --directory="vendor/github.com/sagernet/$module" "$p" ||
         { echo "${p#"$here"/} does not apply to sing-box $VERSION" >&2; exit 1; }
     patched+="${patched:+,}$(basename "$p" .patch)"
 done
+
+# SB_TEST=1 runs the tests that came with the patches (go mod vendor brings
+# none of its own). For a build for this machine; test files never get into
+# the binary.
+if [ -n "${SB_TEST:-}" ]; then
+    go test -mod=vendor -count=1 -tags "$TAGS" $(find vendor -name '*_test.go' -exec dirname {} \; | sort -u | sed 's#^vendor/##') >&2
+fi
 
 # The godebug defaults are the official release's (see release/LDFLAGS).
 go build -mod=vendor -trimpath -buildvcs=false -tags "$TAGS" \

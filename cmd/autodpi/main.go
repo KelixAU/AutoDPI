@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,7 @@ import (
 	"github.com/Shuushi0/AutoDPI/internal/ui"
 	"github.com/Shuushi0/AutoDPI/internal/update"
 	"github.com/Shuushi0/AutoDPI/internal/version"
+	"github.com/Shuushi0/AutoDPI/scripts"
 )
 
 const usageTR = `autodpi — yerel, şeffaf DPI-bypass servisi
@@ -63,7 +65,7 @@ Kullanım:
   autodpi networks                 bilinen ağlar
   autodpi log [-n 50]              olay günlüğü
   autodpi maint <eylem>            bakım (sudo gerekmez): clear-logs | restart | shutdown | flush-dns |
-                                   retest | reset-list | reset-all-lists | reconcile
+                                   retest | reset-list | reset-all-lists | reconcile | warp-on | warp-off
   autodpi update [install | skip]  yeni sürümü denetle (install: şimdi kur; skip: bu sürümü atla)
 
 Tanı:
@@ -98,7 +100,7 @@ Use:
   autodpi networks                 known networks
   autodpi log [-n 50]              event log
   autodpi maint <action>           maintenance (no sudo needed): clear-logs | restart | shutdown | flush-dns |
-                                   retest | reset-list | reset-all-lists | reconcile
+                                   retest | reset-list | reset-all-lists | reconcile | warp-on | warp-off
   autodpi update [install | skip]  look for a newer version (install: install it now; skip: skip this version)
 
 Diagnostics:
@@ -117,6 +119,7 @@ The language follows the system; set AUTODPI_LANG=tr or en, or "language" in the
 func usage() string { return i18n.T(usageTR, usageEN) }
 
 func main() {
+	service.OwnFolders()
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage())
 		os.Exit(2)
@@ -134,7 +137,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: autodpi logged FILE command [args...]")
 			os.Exit(2)
 		}
-		f, err := os.OpenFile(os.Args[2], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		f, err := sysx.OpenOutFile(os.Args[2]) // not through a link: this runs elevated
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -165,6 +168,7 @@ func main() {
 	}
 	switch cmd {
 	case supervise.GuardCmd:
+		runtime.GOMAXPROCS(1) // it only waits on its children: fewer threads, less memory
 		os.Exit(supervise.RunGuard(args))
 	case "daemon":
 		runDaemon(args)
@@ -225,7 +229,7 @@ func main() {
 			die("%v", err)
 		}
 	case "lang":
-		// The language the texts are in, for scripts (the Windows menu).
+		// The language the texts are in, for the emergency brake scripts.
 		fmt.Println(i18n.Lang())
 	case "version", "--version", "-v":
 		// The second word is the version and stays so: install reads it from
@@ -264,6 +268,19 @@ func parseFlags(fs *flag.FlagSet, args []string) {
 	}
 	fmt.Fprintln(os.Stderr, i18n.T("hata: ", "error: ")+flagError(err))
 	printFlags(os.Stderr, fs)
+	os.Exit(2)
+}
+
+// noWords refuses what follows the flags of a command that takes nothing
+// else. The flag package stops reading at the first word that is not a flag,
+// so `list home --all` printed one network, `log 100` fifty events and
+// `daemon x --for 2m` ran without its time limit, none with a word about
+// what had been dropped.
+func noWords(fs *flag.FlagSet) {
+	if fs.NArg() == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, i18n.T("hata: autodpi %s argüman almaz (verilen: %s)\n", "error: autodpi %s takes no arguments (got: %s)\n"), fs.Name(), strings.Join(fs.Args(), " "))
 	os.Exit(2)
 }
 
@@ -323,6 +340,7 @@ func runDaemon(args []string) {
 	verbose := fs.Bool("v", false, i18n.T("ayrıntılı günlük", "verbose log"))
 	testPort := fs.Int("test-port", 0, i18n.T("geliştirme: TUN yerine bu loopback portunda aynı kurallarla bir proxy aç (root gerekmez)", "development: a proxy with the same rules on this loopback port instead of the TUN (no root needed)"))
 	parseFlags(fs, args)
+	noWords(fs)
 
 	var w io.Writer = os.Stderr
 	var logFiles []string
@@ -339,6 +357,11 @@ func runDaemon(args []string) {
 		// way; the file just opened is done by Open.
 		for _, f := range logFiles[1:] {
 			logx.Private(f)
+			// launchd only ever adds to its file: a service that crashes at
+			// every start would fill the disk with it.
+			if fi, err := os.Stat(f); err == nil && fi.Size() > 5<<20 {
+				_ = os.Truncate(f, 0)
+			}
 		}
 		defer rot.Close()
 		w = rot
@@ -368,6 +391,9 @@ func runDaemon(args []string) {
 	if service.Supervised() {
 		service.EnsureLoginAgent(p)
 		service.RefreshJob(p)
+		if p.System && sysx.IsRoot() {
+			keepBrake(p)
+		}
 	}
 	// A machine-wide SSL_CERT_FILE or SSL_CERT_DIR (set for some other
 	// program, and inherited by every service on Windows) replaces the
@@ -395,6 +421,15 @@ func runDaemon(args []string) {
 		// A hidden icon comes back while AutoDPI is in an error.
 		onState = service.IconOnTrouble(ctx, p, log)
 	}
+	trial := *dur > 0 && !service.Supervised()
+	var worked atomic.Bool // the trial, up to its end
+	if trial {
+		onState = func(s string) {
+			if s != "stopped" {
+				worked.Store(s == daemon.StateActive)
+			}
+		}
+	}
 	body := func(ctx context.Context) error {
 		err := daemon.New(cfg, p, self(), log).Run(ctx, daemon.Options{
 			NoTun: *noTun, MaxRuntime: *dur, TestPort: *testPort, LogFiles: logFiles, Supervised: service.Supervised(), ConfigErr: configErr, OnState: onState,
@@ -417,8 +452,15 @@ func runDaemon(args []string) {
 		log.Error("daemon stopped", "err", err)
 		die("%v", err)
 	}
-	if *dur > 0 && !service.Supervised() {
+	if trial {
 		service.AfterTrial(p)
+		// Its log names sites and nothing would remove it later. It stays for
+		// a support report when the trial did not work, or when the emergency
+		// brake ended it.
+		if *logFile != "" && worked.Load() && ctx.Err() == nil {
+			_ = w.(io.Closer).Close()
+			_, _ = os.Remove(*logFile), os.Remove(*logFile+".1")
+		}
 	}
 	if removeSelf.Load() {
 		log.Info("the app was removed and the user said the service should go too: removing the service")
@@ -434,6 +476,7 @@ func install(args []string) {
 	app := fs.String("app", "", i18n.T("kurulumu isteyen uygulama paketi (uygulamanın Kur düğmesi verir)", "the app bundle that asked for the install (given by the app's Install button)"))
 	uid := fs.Int("uid", 0, i18n.T("o uygulamayı çalıştıran kullanıcı", "the user that app runs as"))
 	parseFlags(fs, args)
+	noWords(fs)
 	if !embedded.Embedded() {
 		die(i18n.T("bu derleme yardımcı ikili dosyaları içermiyor; kurulum için scripts/build.sh ile üretilen dist/autodpi kullanın", "this build does not embed the helper binaries; install the dist/autodpi that scripts/build.sh produces"))
 	}
@@ -463,10 +506,7 @@ func install(args []string) {
 	if err := service.Install(p, self()); err != nil {
 		die("%v", err)
 	}
-	keepBrake(p, filepath.Dir(self()))
-	if *app != "" {
-		keepBrake(p, filepath.Join(*app, "Contents", "Resources"))
-	}
+	keepBrake(p)
 	fmt.Println(i18n.T("kuruldu. Durum için: autodpi status   ·   günlük: ", "installed. State: autodpi status   ·   log: ") + service.LogPath(p))
 	trayErr := error(nil)
 	if *app != "" {
@@ -505,47 +545,37 @@ func installedVersion(exe string) string {
 	return ""
 }
 
-// brakeNames are the emergency brake scripts as the archive carries them.
-var brakeNames = []string{"restore-network.sh", "restore-network.ps1"}
-
-// keepBrake copies the emergency brake from dir (the folder this program is
-// in; the app's Resources for an install the app started) into the service's
-// folder. It used to exist only in the folder the archive was
-// unpacked into, which people delete once the program is installed: on the
-// day the network needed putting back there was nothing to run. Best effort
-// (a build from source has no script beside it).
-func keepBrake(p paths.Set, dir string) {
-	for _, name := range brakeNames {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil || len(b) == 0 || len(b) > 1<<20 {
-			continue
-		}
-		_ = fsx.WriteFile(filepath.Join(p.Support, name), b, 0o755)
+// keepBrake puts the emergency brake into the service's folder. It used to
+// exist only in the folder the archive was unpacked into, which people delete
+// once the program is installed: on the day the network needed putting back
+// there was nothing to run. At every start of the service as well: an update
+// replaces the program and the app only, and the script stayed the one of the
+// version that was installed by hand, or was not there at all.
+func keepBrake(p paths.Set) {
+	f := brakePath(p)
+	if have, err := os.ReadFile(f); err != nil || !bytes.Equal(have, scripts.Brake) {
+		_ = fsx.WriteFile(f, scripts.Brake, 0o755)
 	}
+	// Windows: a window that is not the installed one (Setup opened by itself)
+	// has this copy run as administrator, and looks first at whose file it is
+	// (sysx.TrustedProgram). With the folder's administrators-only access it
+	// could not look at all, and said that there was no script.
+	_ = sysx.SecureExe(f)
 }
 
-// brakePath is the installed brake for this system, "" when there is none.
-func brakePath(p paths.Set) string {
-	name := brakeNames[0]
-	if runtime.GOOS == "windows" {
-		name = brakeNames[1]
-	}
-	f := filepath.Join(p.Support, name)
-	if _, err := os.Stat(f); err != nil {
-		return ""
-	}
-	return f
-}
+func brakePath(p paths.Set) string { return filepath.Join(p.Support, scripts.BrakeName) }
 
 func uninstall(args []string) {
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	purge := fs.Bool("purge", false, i18n.T("öğrenilen listeleri de sil", "delete the learned lists too"))
 	parseFlags(fs, args)
+	noWords(fs)
 	if err := service.Uninstall(paths.Default(), *purge); err != nil {
 		die("%v", err)
 	}
 	if !*purge {
-		if b := brakePath(paths.Default()); b != "" {
+		b := brakePath(paths.Default())
+		if _, err := os.Stat(b); err == nil {
 			// Kept on purpose: it is what puts the network back when
 			// something else on this computer still holds it.
 			fmt.Printf(i18n.T("acil fren yerinde bırakıldı: %s\n", "the emergency brake was left in place: %s\n"), b)
@@ -589,6 +619,8 @@ func maintDone(action string) string {
 		"reset-list":      i18n.T("bu ağın otomatik öğrenilen listesi silindi (elle eklenenler kaldı)", "this network's automatically learned list was deleted (manual entries stay)"),
 		"reset-all-lists": i18n.T("tüm ağların otomatik öğrenilen listesi silindi (elle eklenenler kaldı)", "every network's automatically learned list was deleted (manual entries stay)"),
 		"reconcile":       i18n.T("yakalama yeniden değerlendiriliyor", "the capture is being re-evaluated"),
+		"warp-on":         i18n.T("Cloudflare WARP proxy kipine alındı ve son motor olarak eklendi; servis yeniden başlıyor", "Cloudflare WARP was put in proxy mode and added as the last engine; the service is restarting"),
+		"warp-off":        i18n.T("WARP motoru kaldırıldı ve WARP eski kipine alındı; servis yeniden başlıyor", "the WARP engine was removed and WARP was put back in its earlier mode; the service is restarting"),
 	}[action]
 }
 
@@ -602,7 +634,20 @@ func maint(args []string) {
 	if !ok {
 		die(i18n.T("kullanım: ", "usage: ") + "autodpi maint " + strings.Join(ipc.MaintActions, " | "))
 	}
-	call(ipc.Request{Cmd: "maint", Action: args[0]}, nil, 20*time.Second)
+	if !strings.HasPrefix(args[0], "warp-") {
+		call(ipc.Request{Cmd: "maint", Action: args[0]}, nil, 20*time.Second)
+		fmt.Println(done)
+		return
+	}
+	// The service waits for WARP to connect. Its warning is that WARP was not
+	// put back in its own mode: the engine is out all the same.
+	var r struct {
+		Warning string `json:"warning"`
+	}
+	call(ipc.Request{Cmd: "maint", Action: args[0]}, &r, 75*time.Second)
+	if r.Warning != "" {
+		done = i18n.T("WARP motoru kaldırıldı; servis yeniden başlıyor. ", "the WARP engine was removed; the service is restarting. ") + r.Warning
+	}
 	fmt.Println(done)
 }
 
@@ -618,6 +663,9 @@ func updateCmd(args []string) {
 	switch {
 	case action == "install":
 		fmt.Printf(i18n.T("%s indiriliyor ve kuruluyor; servis birazdan yeniden başlayacak. Başlamazsa nedeni: autodpi log\n", "downloading and installing %s; the service restarts shortly. If it does not, see why with: autodpi log\n"), u.Latest)
+	case action == "skip" && u.Latest == "":
+		// Nothing newer is known: nothing was skipped (see daemon's request).
+		fmt.Printf(i18n.T("autodpi %s güncel\n", "autodpi %s is up to date\n"), u.Current)
 	case action == "skip":
 		fmt.Println(i18n.T("bu sürüm bir daha duyurulmayacak", "this version will not be announced again"))
 	case u.Error != "":
@@ -702,9 +750,9 @@ func status() {
 		"Open:      %d names (opened directly several times in a row; take the light path, kept in memory)\n"), s.Open)
 	fmt.Printf(i18n.T("Motorlar:  %s\n", "Engines:   %s\n"), strings.Join(s.Engines, " > "))
 	o := s.Observer
-	fmt.Printf(i18n.T("Gözlemci:  %d bağlantı: %d direkt, %d yedek motorla açıldı, %d gözlenmeden geçti\n",
-		"Observer:  %d connections: %d direct, %d opened by a fallback engine, %d passed unobserved\n"),
-		o.Conns, o.Direct, o.Fallback, o.Passthrough)
+	fmt.Printf(i18n.T("Gözlemci:  %d bağlantı: %d direkt, %d motorla açıldı, %d gözlenmeden geçti\n",
+		"Observer:  %d connections: %d direct, %d opened by an engine, %d passed unobserved\n"),
+		o.Conns, o.Direct, o.Fallback+o.Listed, o.Passthrough)
 	if u := s.Update; u != nil && u.Latest != "" && !u.Skipped {
 		fmt.Printf(i18n.T("Güncelleme: %s hazır (autodpi update)\n", "Update:    %s is out (autodpi update)\n"), u.Latest)
 	}
@@ -719,6 +767,7 @@ func list(args []string) {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	all := fs.Bool("all", false, i18n.T("bütün ağlar", "every network"))
 	parseFlags(fs, args)
+	noWords(fs)
 	var r daemon.ListResult
 	call(ipc.Request{Cmd: "list", All: *all}, &r, 10*time.Second)
 	if len(r.Networks) == 0 {
@@ -840,6 +889,7 @@ func logCmd(args []string) {
 	fs := flag.NewFlagSet("log", flag.ContinueOnError)
 	n := fs.Int("n", 50, i18n.T("kaç olay", "how many events"))
 	parseFlags(fs, args)
+	noWords(fs)
 	var js []daemon.JournalEntry
 	call(ipc.Request{Cmd: "log", N: *n}, &js, 10*time.Second)
 	for _, j := range js {
@@ -866,10 +916,7 @@ func runDoctor(args []string) {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, i18n.T("sonuçları JSON olarak yaz (uygulamalar için)", "print the results as JSON (for the apps)"))
 	parseFlags(fs, args)
-	if fs.NArg() != 0 {
-		fmt.Fprintf(os.Stderr, i18n.T("hata: autodpi %s argüman almaz (verilen: %s)\n", "error: autodpi %s takes no arguments (got: %s)\n"), "doctor", strings.Join(fs.Args(), " "))
-		os.Exit(2)
-	}
+	noWords(fs)
 	checks := doctor.Run(paths.Default())
 	if *asJSON {
 		_ = json.NewEncoder(os.Stdout).Encode(checks)
@@ -928,7 +975,7 @@ func runReport(args []string) {
 	p := paths.Default()
 	logs := []string{service.LogPath(p), service.LogPath(p) + ".1"}
 	if runtime.GOOS == "darwin" {
-		logs = append(logs, "/var/log/autodpi.crash.log")
+		logs = append(logs, "/var/log/autodpi.crash.log", "/var/log/autodpi-deneme.log") // the last: the app's trial
 	}
 	if runtime.GOOS == "windows" {
 		// The five-minute trial's log, beside the program in the unpacked folder.

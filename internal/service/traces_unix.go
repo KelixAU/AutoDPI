@@ -84,7 +84,7 @@ func removeUserTraces(everything bool) {
 		return
 	}
 	removeTracesWithin(homes, homeTraces, 2*time.Second)
-	removeTracesWithin(temps, []trace{{path: "T/" + brokenConfigs}}, 0)
+	removeTracesWithin(temps, []trace{{path: "T/" + brokenConfigs}, {path: "T/" + brokenConfigsNew}}, 0)
 	for _, f := range trialLogs {
 		_ = os.Remove(f)
 	}

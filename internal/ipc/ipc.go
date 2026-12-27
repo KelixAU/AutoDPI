@@ -19,7 +19,7 @@ import (
 // MaintActions are the actions of the "maint" command. They run in the
 // daemon, which is root, so neither the command line nor the settings page
 // needs an administrator prompt for them.
-var MaintActions = []string{"clear-logs", "restart", "shutdown", "flush-dns", "retest", "reset-list", "reset-all-lists", "reconcile"}
+var MaintActions = []string{"clear-logs", "restart", "shutdown", "flush-dns", "retest", "reset-list", "reset-all-lists", "reconcile", "warp-on", "warp-off"}
 
 // UpdateActions are the actions of the "update" command: look for a newer
 // release now, download and install it now, or stop announcing it.
@@ -32,6 +32,7 @@ type Request struct {
 	Host   string `json:"host,omitempty"`
 	All    bool   `json:"all,omitempty"`
 	N      int    `json:"n,omitempty"`
+	Rev    string `json:"rev,omitempty"`    // for "list": the answer the client holds (ListResult.Rev)
 	Action string `json:"action,omitempty"` // for cmds "maint" and "update"
 	State  string `json:"state,omitempty"`  // for "maint" "show-state": the state to show
 	// Lang is the client's language, "tr" or "en": the daemon writes the

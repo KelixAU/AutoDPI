@@ -17,10 +17,8 @@ func runCmd(name string, args ...string) (string, error) {
 	return string(out), err
 }
 
-// DefaultRoute returns the interface and gateway of the system default route.
-// With a full-tunnel VPN or our own TUN up, this still names the physical
-// interface because those only add more specific 0/1 and 128/1 routes.
-func DefaultRoute() (iface, gateway string, err error) {
+// defaultRoute is DefaultRoute, asking route(8).
+func defaultRoute() (iface, gateway string, err error) {
 	out, err := runCmd("/sbin/route", "-n", "get", "default")
 	iface, gateway = routeField(out, "interface"), routeField(out, "gateway")
 	if iface == "" {

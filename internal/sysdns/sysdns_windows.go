@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/Shuushi0/AutoDPI/internal/sysx"
 )
 
 // Manager on Windows does not repoint any adapter's resolver.
@@ -40,7 +42,7 @@ func flushCaches() {
 			return
 		}
 	}
-	_ = exec.Command("ipconfig", "/flushdns").Run()
+	_ = exec.Command(sysx.SystemExe("ipconfig.exe"), "/flushdns").Run()
 }
 
 func (m *Manager) flush() {
@@ -77,11 +79,11 @@ func (m *Manager) Take(iface string) error {
 	return nil
 }
 
-// Release flushes again so nothing the TUN answered outlives it. A dns-saved
+// Release flushes again so nothing the TUN answered outlives it, also when the
+// capture went before Take: the TUN is asked from its first second. A dns-saved
 // file left by a macOS-style build is removed. Safe to call any time.
 func (m *Manager) Release() error {
 	m.mu.Lock()
-	was := m.holding
 	m.holding = false
 	m.mu.Unlock()
 	if m.File != "" {
@@ -89,9 +91,9 @@ func (m *Manager) Release() error {
 			return err
 		}
 	}
-	if was {
-		m.flush()
-		m.log().Info("DNS cache flushed after the capture")
-	}
+	m.flush()
 	return nil
 }
+
+// Moved is macOS': here strict_route keeps every other resolver shut.
+func (m *Manager) Moved() bool { return false }

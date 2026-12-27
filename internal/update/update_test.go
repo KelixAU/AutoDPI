@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Shuushi0/AutoDPI/internal/paths"
 )
@@ -525,5 +526,37 @@ func TestSwapGetsPastALeftoverThatCannotBeRemoved(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(stuck + "-*"); len(m) != 1 {
 		t.Fatalf("the leftover was not moved aside: %v", m)
+	}
+}
+
+// Apply is Probe followed by Swap, as the service runs them.
+func Apply(p paths.Set, st Staged, from string, s *State) error {
+	if err := Probe(context.Background(), p, st); err != nil {
+		return err
+	}
+	return Swap(p, st, from, s)
+}
+
+// A line that dies after the headers of the small files: the download ends
+// like one that stalls in the archive, not after hours of "downloading".
+func TestASignatureFileThatStallsEndsTheDownload(t *testing.T) {
+	key := withKey(t)
+	old := stallMax
+	stallMax = 200 * time.Millisecond
+	t.Cleanup(func() { stallMax = old })
+	srv, r := serve(t, makeZip(t, zipFile{"autodpi-macos-arm64-0.2.0/autodpi", "bin", 0o755}), key, false)
+	stuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.Write([]byte("half"))
+		w.(http.Flusher).Flush()
+		<-req.Context().Done()
+	}))
+	t.Cleanup(stuck.Close)
+	r.Sums.URL = stuck.URL + "/SHA256SUMS"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := Fetch(ctx, srv.Client(), r, t.TempDir())
+	if err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "stood still") {
+		t.Fatalf("err = %v (the caller's own limit: %v)", err, ctx.Err())
 	}
 }

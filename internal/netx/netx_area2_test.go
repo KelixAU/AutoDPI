@@ -250,8 +250,10 @@ func TestArea2_RealRouteHelpersAreCoherent(t *testing.T) {
 			t.Fatalf("gateway %q is not an address", gw)
 		}
 	}
-	if HasGlobalIPv6("lo0") || HasGlobalIPv6("no-such-if") || HasGlobalIPv6("") {
-		t.Fatal("HasGlobalIPv6 true for lo0/unknown")
+	for _, iface := range []string{"lo0", "no-such-if", ""} {
+		if len(GlobalIPv6Prefixes(iface)) > 0 {
+			t.Fatalf("a global IPv6 prefix on %q", iface)
+		}
 	}
 	if got := InterfaceWithIP("::1"); got == "" {
 		t.Log("::1 is on no interface (IPv6 turned off here)")

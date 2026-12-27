@@ -2,6 +2,8 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +75,12 @@ type Pending struct {
 	To     string    `json:"to"`
 	At     time.Time `json:"at"`
 	Starts int       `json:"starts"` // daemon starts since the swap
+	// Sum is the SHA-256 of the program the swap put in place: what tells it
+	// from the one it replaced without running either (see Swap).
+	Sum string `json:"sum,omitempty"`
+	// App: the macOS app has been at its place since the swap. Missing after
+	// that, it was the user who took it away (see Heal).
+	App bool `json:"app,omitempty"`
 }
 
 // Result is how the last update ended.
@@ -163,14 +171,6 @@ func newPath(dst string) string {
 	return filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".new")
 }
 
-// Apply is Probe followed by Swap.
-func Apply(p paths.Set, st Staged, from string, s *State) error {
-	if err := Probe(context.Background(), p, st); err != nil {
-		return err
-	}
-	return Swap(p, st, from, s)
-}
-
 // Probe runs the staged release's own checks on this machine and changes
 // nothing. It can take minutes on a slow machine: callers do not hold locks
 // that a status request needs. ErrSelfTest is a verdict on the release; any
@@ -200,10 +200,10 @@ func Swap(p paths.Set, st Staged, from string, s *State) error {
 	if s.Swap != nil {
 		// An earlier try's: only a start settles it (Resume). What can be
 		// done from here is to make sure there is something to start.
-		Heal(p)
+		Heal(p, s)
 		return ErrHalfSwapped
 	}
-	Heal(p)
+	Heal(p, s)
 	ts := targets(p, st.Dir)
 	if _, err := os.Lstat(ts[0].dst); err != nil {
 		return fmt.Errorf("%s is not at its place and no copy of it could be put back: %w", filepath.Base(ts[0].dst), err)
@@ -236,9 +236,17 @@ func Swap(p paths.Set, st Staged, from string, s *State) error {
 	over := s.Pending != nil
 	if over {
 		from = s.Pending.From
+		// Unless that copy is gone (a cleaner took it) and the program at the
+		// path is the unconfirmed one: that is what is kept now, and what a
+		// rollback of this update lands on. Where the unconfirmed program was
+		// taken instead and Heal put the confirmed one back, the sums differ
+		// and the record stays as it was.
+		if _, err := os.Lstat(oldPath(ts[0].dst)); err != nil && s.Pending.Sum != "" && fileSum(ts[0].dst) == s.Pending.Sum {
+			from = s.Pending.To
+		}
 	}
 	file := StateFile(p)
-	intent := &Pending{From: from, To: st.Version, At: time.Now()}
+	intent := &Pending{From: from, To: st.Version, At: time.Now(), Sum: fileSum(ts[0].fresh)}
 	s.Swap = intent
 	if err := s.Save(file); err != nil {
 		s.Swap = nil
@@ -294,6 +302,20 @@ func Swap(p paths.Set, st Staged, from string, s *State) error {
 	// disk: the start that follows settles it (Resume).
 	_ = s.Save(file)
 	return nil
+}
+
+// fileSum is the SHA-256 of the file at path, "" when it cannot be read.
+func fileSum(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ErrHalfSwapped is Swap's answer when files were replaced, the swap then
@@ -379,10 +401,18 @@ var (
 // version, then whatever else there is: any program at the path can be
 // started and can settle the rest, none cannot. It reports whether the
 // program itself is at its place afterwards.
-func Heal(p paths.Set) bool {
+//
+// An app the user threw away while an update waits to be confirmed is not
+// such a case: the version before came out of the Trash by itself within half
+// a minute. Its kept copy goes too.
+func Heal(p paths.Set, s *State) bool {
 	ts := targets(p, "")
 	for _, t := range ts {
 		if _, err := os.Lstat(t.dst); err == nil {
+			continue
+		}
+		if t.dst == AppPath && thrownAway(ts[0].dst, s) {
+			_ = fsRemoveAll(oldPath(t.dst))
 			continue
 		}
 		cands := []string{oldPath(t.dst)}
@@ -402,6 +432,17 @@ func Heal(p paths.Set) bool {
 		}
 	}
 	_, err := os.Lstat(ts[0].dst)
+	return err == nil
+}
+
+// thrownAway tells an app the user removed from one a move left without its
+// place: it has been there since the swap, and no move is under way. A
+// rollback is one: it takes the program's kept copy first.
+func thrownAway(program string, s *State) bool {
+	if s.Swap != nil || s.Pending == nil || !s.Pending.App {
+		return false
+	}
+	_, err := os.Lstat(oldPath(program))
 	return err == nil
 }
 
@@ -562,7 +603,7 @@ const (
 
 // Resume runs once when the daemon starts, before anything else.
 func Resume(p paths.Set, current string, s *State) Action {
-	Heal(p)
+	Heal(p, s)
 	if sw := s.Swap; sw != nil {
 		// A swap was begun and its end never recorded (see Swap).
 		s.Swap = nil
@@ -622,6 +663,13 @@ func Resume(p paths.Set, current string, s *State) Action {
 		cleanup(p)
 		return Nothing
 	}
+	// The download has done its part. On a nearly full disk it is the room
+	// this version needs to unpack its helper programs: with it still there
+	// such an update could not start, and was taken back as a broken one.
+	_ = fsRemoveAll(WorkDir(p))
+	if _, err := os.Lstat(AppPath); err == nil {
+		s.Pending.App = true
+	}
 	s.Pending.Starts++
 	if s.Pending.Starts > MaxStarts {
 		if err := Rollback(p, s, "the new version stopped again and again"); err != nil {
@@ -646,6 +694,7 @@ func Commit(p paths.Set, s *State) error {
 	if s.Pending == nil {
 		return nil
 	}
+	Heal(p, s) // while it still knows whether the app was thrown away
 	pending, last, latest := s.Pending, s.Last, s.Latest
 	s.Last = &Result{From: s.Pending.From, To: s.Pending.To, At: time.Now(), OK: true}
 	if s.Latest != nil && Compare(s.Latest.Version, s.Pending.To) <= 0 {
@@ -679,7 +728,7 @@ func Rollback(p paths.Set, s *State, why string) error {
 		}
 		if err := putBack(t.dst); err != nil {
 			if i == 0 {
-				Heal(p) // whatever happened, something has to be at the path
+				Heal(p, s) // whatever happened, something has to be at the path
 				return err
 			}
 			// The apps beside it are not worth staying on a broken service
@@ -710,6 +759,7 @@ func putBack(dst string) error {
 func Forget(p paths.Set) {
 	file := StateFile(p)
 	s := LoadState(file)
+	Heal(p, &s)
 	if s.Pending != nil || s.Swap != nil || s.Tries != nil || s.FinishRollback {
 		s.Pending, s.Swap, s.Tries, s.FinishRollback = nil, nil, nil, false
 		_ = s.Save(file)
@@ -726,7 +776,7 @@ func failedPath(dst string) string {
 // tray app that has not restarted yet on Windows) stays until the next start.
 func cleanup(p paths.Set) {
 	// Never while a kept copy is the only copy there is.
-	Heal(p)
+	Heal(p, &State{})
 	// Temporary files of a state save that a power cut left behind (a save
 	// under way has one a few milliseconds old).
 	if tmps, _ := filepath.Glob(filepath.Join(filepath.Dir(StateFile(p)), "."+filepath.Base(StateFile(p))+".tmp-*")); len(tmps) > 0 {

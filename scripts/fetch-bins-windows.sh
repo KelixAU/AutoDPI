@@ -15,8 +15,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SB_VERSION=1.14.4 # also the sing-box requirement in tools/singbox/go.mod
-SB_SHA256=99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df # windows-amd64 zip
+SB_VERSION=1.14.9 # also the sing-box requirement in tools/singbox/go.mod
+SB_SHA256=51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1 # windows-amd64 zip
 SB_URL="https://github.com/SagerNet/sing-box/releases/download/v$SB_VERSION/sing-box-$SB_VERSION-windows-amd64.zip"
 
 sha256() {

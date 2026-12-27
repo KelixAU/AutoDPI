@@ -51,14 +51,14 @@ for i in $(seq 1 30); do $MAD list 2>/dev/null | grep -q 'discord.com' && break;
 $MAD list | grep -E 'DOMAIN|discord' || echo "   FAILED: discord.com was not listed"
 $MAD log -n 8
 
-echo "=== 5. listed now: next connection should bypass the observer entirely"
-sleep 2; before=$(observed discord.com)
+echo "=== 5. listed now: the next connection starts at its engine, the real path is not tried"
+sleep 2
 fetch discord.com
-sleep 1; after=$(observed discord.com)
-if [ "$before" = "$after" ]; then
-  echo "   observer flows for discord.com: $before before, $after after: went straight to the engine"
+sleep 1; last=$(grep "msg=observed sni=discord.com " $SP/e2e-daemon.log | tail -1)
+if echo "$last" | grep -q 'outcome="" engine="" listed=[a-z]' && ! echo "$last" | grep -q 'direct:'; then
+  echo "   opened by its listed engine: $(echo "$last" | sed -E 's/^.*(listed=[a-z0-9]+).*$/\1/')"
 else
-  echo "   FAILED: observer flows for discord.com: $before before, $after after: it went through the observer"
+  echo "   FAILED: not opened by its listed engine alone: $(echo "$last" | sed -E 's/^.*msg=observed/observed/' | cut -c1-200)"
 fi
 
 echo "=== 6. test command (all engines)"; $MAD test gateway.discord.gg --all

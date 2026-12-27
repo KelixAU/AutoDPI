@@ -65,6 +65,7 @@ func TestRouteFlappingDoesNotDefeatFailOpen(t *testing.T) {
 		pass(t, d)
 		f.set(func(f *fakeSys) { f.net.Online, f.iface = true, "en0" })
 		pass(t, d)
+		pass(t, d) // the check comes with the pass after the return
 	}
 	if d.running() {
 		t.Fatalf("the broken capture was never released (badChecks=%d)", d.badChecks)

@@ -1,0 +1,324 @@
+AutoDPI's change to sing-box 1.14.9: a connection that was reset ends with a
+reset on the other side as well.
+
+When one side of a relayed connection is reset, sing-box closes the other
+side the ordinary way. A program then reads a normal end of stream: a download
+over plain http that the server or the line cut in the middle looks complete.
+The same goes the other way, for a server whose client has gone.
+
+The other side now gets a reset too, once everything written to it before has
+arrived (a reset throws away what is still unsent, a plain close does not).
+What has not arrived after 5 seconds, because the program does not read, is
+left to a plain close, as before. A normal end, a half-close, a timeout and
+the connections sing-box ends itself are what they were.
+
+macOS only: Windows has no simple way to ask whether what was written has
+arrived, and closes as before.
+
+Applied by scripts/build-singbox.sh to the vendored source; SB_TEST=1 also
+runs the test at the end.
+
+diff --git a/route/conn.go b/route/conn.go
+index 66bdcf0..a38f0be 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -311,6 +311,7 @@ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn,
+ 
+ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+ 	if err != nil {
++		passReset(err, source, destination)
+ 		common.Close(source, destination)
+ 	} else {
+ 		destinationWriter, _ := N.UnwrapCountWriter(destination, nil)
+diff --git a/route/conn_reset_darwin.go b/route/conn_reset_darwin.go
+new file mode 100644
+index 0000000..2441523
+--- /dev/null
++++ b/route/conn_reset_darwin.go
+@@ -0,0 +1,59 @@
++package route
++
++import (
++	"errors"
++	"net"
++	"time"
++
++	"github.com/sagernet/sing/common"
++
++	"golang.org/x/sys/unix"
++)
++
++// resetDeliveryTimeout is how long a reset waits for what came before it to
++// arrive on the other side.
++const resetDeliveryTimeout = 5 * time.Second
++
++// passReset makes the coming close of the connections a reset when err says
++// that one of them was reset by its peer. A plain close would tell the other
++// side that everything has been said: a download the server cut looks complete.
++func passReset(err error, conns ...net.Conn) {
++	// A write finds a reset connection as EPIPE.
++	if !errors.Is(err, unix.ECONNRESET) && !errors.Is(err, unix.EPIPE) {
++		return
++	}
++	for _, conn := range conns {
++		if tcpConn, isTCPConn := common.Cast[*net.TCPConn](conn); isTCPConn && waitDelivered(tcpConn) {
++			_ = tcpConn.SetLinger(0)
++		}
++	}
++}
++
++// waitDelivered reports whether the peer has all that was written to conn. A
++// reset throws away what is still unsent, which a plain close delivers: a
++// program that reads slowly would lose the end of an answer that is complete.
++func waitDelivered(conn *net.TCPConn) bool {
++	rawConn, err := conn.SyscallConn()
++	if err != nil {
++		return false
++	}
++	deadline := time.Now().Add(resetDeliveryTimeout)
++	for interval := time.Millisecond; ; interval = min(2*interval, 50*time.Millisecond) {
++		unsent := -1
++		_ = rawConn.Control(func(fd uintptr) {
++			if _, err := unix.Getpeername(int(fd)); err != nil {
++				return // the one that was reset
++			}
++			if n, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_NWRITE); err == nil {
++				unsent = n
++			}
++		})
++		if unsent <= 0 {
++			return unsent == 0
++		}
++		if time.Now().After(deadline) {
++			return false
++		}
++		time.Sleep(interval)
++	}
++}
+diff --git a/route/conn_reset_other.go b/route/conn_reset_other.go
+new file mode 100644
+index 0000000..3de3a36
+--- /dev/null
++++ b/route/conn_reset_other.go
+@@ -0,0 +1,9 @@
++//go:build !darwin
++
++package route
++
++import "net"
++
++// passReset does nothing where the system does not say whether what came
++// before the reset has arrived: a plain close loses none of it.
++func passReset(error, ...net.Conn) {}
+diff --git a/route/conn_reset_test.go b/route/conn_reset_test.go
+new file mode 100644
+index 0000000..8204420
+--- /dev/null
++++ b/route/conn_reset_test.go
+@@ -0,0 +1,206 @@
++//go:build darwin
++
++package route
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++type resetDialer struct{ net.Dialer }
++
++func (d *resetDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return d.Dialer.DialContext(ctx, network, destination.String())
++}
++
++func (d *resetDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, tun.ErrNoRoute
++}
++
++func tcpPair(t *testing.T) (dialed *net.TCPConn, accepted *net.TCPConn) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	conn, err := net.Dial("tcp", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	other, err := listener.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close(); other.Close() })
++	return conn.(*net.TCPConn), other.(*net.TCPConn)
++}
++
++// relayed is a program and a server with the connection manager between them.
++func relayed(t *testing.T) (manager *ConnectionManager, program, server *net.TCPConn) {
++	program, accepted := tcpPair(t)
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	manager = &ConnectionManager{logger: logger.NOP()}
++	manager.NewConnection(context.Background(), &trackingDialer{resetDialer{}, manager}, accepted,
++		adapter.InboundContext{Destination: M.SocksaddrFromNet(listener.Addr())}, nil)
++	_ = listener.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
++	conn, err := listener.Accept()
++	if err != nil {
++		t.Fatal("the manager opened no connection: ", err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return manager, program, conn.(*net.TCPConn)
++}
++
++type trackingDialer struct {
++	resetDialer
++	manager *ConnectionManager
++}
++
++func (d *trackingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	conn, err := d.resetDialer.DialContext(ctx, network, destination)
++	if err != nil {
++		return nil, err
++	}
++	return d.manager.TrackConn(conn), nil
++}
++
++// ends reads what is left and reports how the stream ended.
++func ends(conn *net.TCPConn) (n int64, how string) {
++	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
++	n, err := io.Copy(io.Discard, conn)
++	switch {
++	case err == nil:
++		return n, "end"
++	case errors.Is(err, syscall.ECONNRESET):
++		return n, "reset"
++	default:
++		return n, err.Error()
++	}
++}
++
++func TestAResetIsPassedOnAsAReset(t *testing.T) {
++	reset := func(conn *net.TCPConn) { _ = conn.SetLinger(0); conn.Close() }
++	for _, c := range []struct {
++		name string
++		run  func(t *testing.T, manager *ConnectionManager, program, server *net.TCPConn) *net.TCPConn // returns the side to look at
++		n    int64
++		how  string
++	}{
++		{"the server resets", func(_ *testing.T, _ *ConnectionManager, program, server *net.TCPConn) *net.TCPConn {
++			_, _ = server.Write(make([]byte, 1000))
++			time.Sleep(50 * time.Millisecond)
++			reset(server)
++			return program
++		}, 1000, "reset"},
++		{"the program resets", func(_ *testing.T, _ *ConnectionManager, program, server *net.TCPConn) *net.TCPConn {
++			_, _ = program.Write(make([]byte, 1000))
++			time.Sleep(50 * time.Millisecond)
++			reset(program)
++			return server
++		}, 1000, "reset"},
++		{"the server resets after the program has finished sending", func(_ *testing.T, _ *ConnectionManager, program, server *net.TCPConn) *net.TCPConn {
++			_ = program.CloseWrite()
++			_, _ = io.Copy(io.Discard, server)
++			_, _ = server.Write(make([]byte, 1000))
++			time.Sleep(50 * time.Millisecond)
++			reset(server)
++			return program
++		}, 1000, "reset"},
++		{"the server is done", func(_ *testing.T, _ *ConnectionManager, program, server *net.TCPConn) *net.TCPConn {
++			_, _ = server.Write(make([]byte, 1000))
++			server.Close()
++			return program
++		}, 1000, "end"},
++		{"the server is done, the program sends on", func(t *testing.T, _ *ConnectionManager, program, server *net.TCPConn) *net.TCPConn {
++			_, _ = server.Write(make([]byte, 1000))
++			_ = server.CloseWrite()
++			if n, how := ends(program); n != 1000 || how != "end" {
++				t.Errorf("the program read %d bytes and then %q", n, how)
++			}
++			_, _ = program.Write(make([]byte, 1000))
++			_ = program.CloseWrite()
++			return server
++		}, 1000, "end"},
++		{"we end it ourselves", func(_ *testing.T, manager *ConnectionManager, program, server *net.TCPConn) *net.TCPConn {
++			_, _ = server.Write(make([]byte, 1000))
++			time.Sleep(50 * time.Millisecond)
++			manager.CloseAll()
++			return program
++		}, 1000, "end"},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			manager, program, server := relayed(t)
++			side := c.run(t, manager, program, server)
++			if n, how := ends(side); n != c.n || how != c.how {
++				t.Errorf("read %d bytes and then %q, want %d and %q", n, how, c.n, c.how)
++			}
++		})
++	}
++	for err, want := range map[error]string{syscall.EPIPE: "reset", syscall.ETIMEDOUT: "end"} {
++		t.Run(err.Error(), func(t *testing.T) {
++			program, accepted := tcpPair(t)
++			server, _ := tcpPair(t)
++			manager := &ConnectionManager{logger: logger.NOP()}
++			manager.finishConnectionCopy(context.Background(), accepted, server, os.NewSyscallError("write", err), false, new(atomic.Bool), nil)
++			if _, how := ends(program); how != want {
++				t.Errorf("the program sees %q, want %q", how, want)
++			}
++		})
++	}
++	// What never reached the server that reset is not waited for.
++	t.Run("the server resets in the middle of an upload", func(t *testing.T) {
++		_, program, server := relayed(t)
++		_ = program.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
++		_, _ = program.Write(make([]byte, 16<<20))
++		start := time.Now()
++		reset(server)
++		if _, how := ends(program); how != "reset" || time.Since(start) > resetDeliveryTimeout/2 {
++			t.Errorf("the program sees %q after %v, want a reset at once", how, time.Since(start))
++		}
++	})
++	// A whole answer, then a reset (a server that closes with a request it has
++	// not read): the program that reads slowly still gets all of it.
++	t.Run("nothing written before the reset is lost", func(t *testing.T) {
++		const size = 6 << 20 // more than the buffers on the way hold
++		_, program, server := relayed(t)
++		go func() {
++			_, _ = server.Write(make([]byte, size))
++			for !waitDelivered(server) {
++			}
++			reset(server)
++		}()
++		time.Sleep(300 * time.Millisecond)
++		_ = program.SetReadDeadline(time.Now().Add(20 * time.Second))
++		buffer, n := make([]byte, 64<<10), 0
++		for {
++			m, err := program.Read(buffer)
++			n += m
++			if err != nil {
++				if !errors.Is(err, syscall.ECONNRESET) {
++					t.Errorf("ended with %v, want a reset", err)
++				}
++				break
++			}
++			time.Sleep(5 * time.Millisecond)
++		}
++		if n != size {
++			t.Errorf("read %d bytes of %d", n, size)
++		}
++	})
++}

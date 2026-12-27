@@ -33,10 +33,8 @@ func Collect(ctx context.Context) Facts {
 		f.Errors = append(f.Errors, "resolver: "+err.Error())
 	}
 	// lsof exits non-zero when it finds nothing, which is the usual answer.
-	if path, err := exec.LookPath("lsof"); err == nil {
-		out, _ := exec.CommandContext(ctx, path, "-nP", "-iUDP:53", "-iTCP:53", "-Fpcn").Output()
-		f.Listeners = parseLsof(string(out))
-	}
+	out, _ := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-iUDP:53", "-iTCP:53", "-Fpcn").Output()
+	f.Listeners = parseLsof(string(out))
 	if b, err := os.ReadFile("/etc/hosts"); err == nil {
 		f.Hosts = parseHosts(string(b))
 	} else if !errors.Is(err, os.ErrNotExist) {

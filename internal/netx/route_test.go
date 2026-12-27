@@ -1,6 +1,9 @@
 package netx
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestInterfaceWithIP(t *testing.T) {
 	if got := InterfaceWithIP("127.0.0.1"); got == "" {
@@ -31,5 +34,22 @@ default            10.39.8.15         UGScg                 en0
 	wg := table + "0/1                10.66.0.1          UGSc                utun7\n"
 	if got := foreignRoute(wg, "utun4"); got != "utun7" {
 		t.Fatalf("a wg-quick style 0/1 route on another utun must count, got %q", got)
+	}
+}
+
+func TestSourceAddr(t *testing.T) {
+	var addrs []net.Addr
+	for _, a := range []string{"fe80::1/64", "169.254.3.4/16", "192.168.100.2/24", "192.168.1.20/24"} {
+		ip, n, _ := net.ParseCIDR(a)
+		addrs = append(addrs, &net.IPNet{IP: ip, Mask: n.Mask})
+	}
+	for gw, want := range map[string]string{"192.168.1.1": "192.168.1.20", "192.168.100.1": "192.168.100.2", "": "192.168.100.2"} {
+		// Without a gateway the first of two is a guess (BindAddr must not act on it).
+		if got, sure := sourceAddr(addrs, net.ParseIP(gw)); got != want || sure != (gw != "") {
+			t.Errorf("gateway %q: %s (sure: %v), want %s", gw, got, sure, want)
+		}
+	}
+	if got, sure := sourceAddr(addrs[:3], nil); got != "192.168.100.2" || !sure {
+		t.Errorf("the only address: %s, sure: %v", got, sure)
 	}
 }

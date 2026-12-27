@@ -47,6 +47,7 @@ let workingAct = ""; // and which one
 let query = "";
 let logEntries = [];
 let listEntries = null; // null: no list for this network yet
+let listRev = ""; // the list answer held (see loadList)
 
 // The five-minute trial: when it ends, and whether one ended while this
 // window looked on (the window then says so instead of going back to "not
@@ -91,7 +92,7 @@ function msg(text, isErr) {
 
 function setState(cls, title, glyph) {
   $("head").className = "m-head " + cls;
-  $("badgetext").textContent = title;
+  setText("badgetext", title);
   setGlyph("badgeglyph", glyph);
 }
 
@@ -190,6 +191,7 @@ async function loadStatus() {
     $("down").hidden = startable && needsRepair(); // now that setup is known
     if (qrFrom) showQR(null, false); // or Esc would close a code nobody sees
     $("body").hidden = true;
+    $("starcard").hidden = true;
     $("coffee").hidden = true; // its pane is in there
     $("updated").textContent = "";
     renderUpdate(null);
@@ -228,7 +230,10 @@ async function loadStatus() {
   const n = s.network || {}, o = s.observer || {};
   const online = !!n.Online;
   $("netcard").classList.toggle("online", online);
-  setGlyph("netglyph", online ? "i-wifi" : "i-wifi-slash");
+  // Waves only for what is known to be wireless: Windows names the adapter
+  // after its kind ("Wi-Fi", "WLAN"; "Ethernet").
+  const wifi = !n.Iface || /wi-?fi|wlan|wireless|kablosuz/i.test(n.Iface);
+  setGlyph("netglyph", !online ? "i-wifi-slash" : wifi ? "i-wifi" : "k-globe");
   $("netlabel").textContent = n.Label || (online ? T("Henüz belirlenmedi", "Not identified yet") : T("Bağlantı yok", "No connection"));
   $("netlabel").title = n.Label || "";
   const parts = [];
@@ -240,18 +245,38 @@ async function loadStatus() {
 
   $("t-list").textContent = num(s.entries);
   $("t-direct").textContent = num(o.Direct);
-  $("t-fallback").textContent = num(o.Fallback);
+  $("t-fallback").textContent = num((o.Fallback || 0) + (o.Listed || 0)); // Listed: the engine a site is listed for
   $("engines").textContent = T("Motorlar: ", "Engines: ") + (s.engines || []).join(" › ");
   $("t-open").textContent = T(num(s.open) + " açık alan adı", num(s.open) + " open names");
-  $("updated").textContent = T("autodpi " + s.version + " · pid " + s.pid + " · çalışma süresi " + s.uptime, "autodpi " + s.version + " · pid " + s.pid + " · up " + s.uptime);
-  $("updated").title = T("Son güncelleme ", "Last update ") + clock.format(new Date());
+  // The process number is for a report, not for the line: with it the uptime
+  // did not fit any more.
+  const up = T("çalışma süresi ", "up ") + s.uptime;
+  $("updated").textContent = "AutoDPI " + s.version + " · " + up;
+  $("updated").title = "AutoDPI " + s.version + " · pid " + s.pid + " · " + up + "\n" + T("Son güncelleme ", "Last update ") + clock.format(new Date());
   renderUpdate(s.update);
   conflictAtOpen = ""; // the service answers: it says itself whether one runs
   quitOnly = false;
   nameShutdown(); // a trial's service can be shut down early too
   renderExtras(s.conflict || "");
+  renderStar((o.Fallback || 0) + (o.Listed || 0) > 0);
   return true;
 }
+
+// The star card: the Windows app says when it is time (setup.star: after some
+// hours of use, and again some time after "Later"). Only while AutoDPI works
+// and has opened something, and never beside a card that has something to say.
+function renderStar(useful) {
+  const others = ["updbanner", "conflictcard", "proxycard", "foldupd", "trialcard"];
+  $("starcard").hidden = !(setup && setup.star && useful && st === "active" && others.every((id) => $(id).hidden));
+}
+function answerStar(a) {
+  if (setup) setup.star = false;
+  $("starcard").hidden = true;
+  trayAct(a);
+}
+$("staryes").onclick = () => answerStar("star");
+$("stardone").onclick = () => answerStar("star-done");
+$("starlater").onclick = () => answerStar("star-later");
 
 /* ---------- folder update, conflicts ---------- */
 
@@ -303,9 +328,9 @@ function renderExtras(live) {
   const name = Date.now() - conflictStopped < 8000 ? "" : live || conflictAtOpen;
   $("conflictcard").hidden = !name;
   if (!name) return;
-  $("conflicttitle").textContent = T(name + " çalışıyor", name + " is running");
-  $("conflicttext").textContent = T("AutoDPI onunla birlikte çalışamaz; ikisi aynı paketleri değiştirir. " + name + " kapanınca AutoDPI kendiliğinden devreye girer.",
-    "AutoDPI cannot work next to it: both change the same packets. Once " + name + " is closed AutoDPI takes over by itself.");
+  setText("conflicttitle", T(name + " çalışıyor", name + " is running"));
+  setText("conflicttext", T("AutoDPI onunla birlikte çalışamaz; ikisi aynı paketleri değiştirir. " + name + " kapanınca AutoDPI kendiliğinden devreye girer.",
+    "AutoDPI cannot work next to it: both change the same packets. Once " + name + " is closed AutoDPI takes over by itself."));
   $("conflictstop").textContent = T("Durdur", "Stop it");
   $("conflictstop").disabled = conflictBusy || !!working;
 }
@@ -338,15 +363,10 @@ function renderUpdate(u) {
   const n = updateNotice(u);
   $("updbanner").hidden = !n;
   if (!n) return;
-  $("updtitle").textContent = n.title;
-  $("updtext").textContent = n.text;
+  setText("updtitle", n.title);
+  setText("updtext", n.text);
   $("updtext").title = n.text; // four lines at most are shown
-  $("updacts").replaceChildren(...n.acts.map((a, i) => {
-    const b = el("button", (a === "install" && n.installLabel) || UPDATE_LABELS[a], i ? "" : "primary");
-    b.type = "button";
-    b.onclick = () => updateAct(a);
-    return b;
-  }));
+  drawActs($("updacts"), n, "", updateAct);
 }
 
 async function updateAct(a) {
@@ -386,33 +406,42 @@ $("updcheck").onclick = async () => {
   b.disabled = false;
 };
 
+sites.redraw = () => { renderLog(); renderList(); };
+
 /* ---------- recent events ---------- */
 
 async function loadLog() {
   try { logEntries = ((await api("GET", "/api/log")) || []).slice().reverse(); }
-  catch (e) { logEntries = []; }
+  catch (e) { return; } // what is held stays: one answer missed is not an empty log
   renderLog();
 }
 
+let logDrawn = "";
 function renderLog() {
+  const now = JSON.stringify([logEntries, sites.hide, [...sites.shown]]);
+  if (now === logDrawn) return; // a hundred rows, the same ones, every three seconds
+  logDrawn = now;
   const ul = $("log");
   ul.replaceChildren();
   ul.hidden = !logEntries.length;
   $("logempty").hidden = logEntries.length > 0;
   for (const x of logEntries) {
     const [sym, color, label] = kindOf(x.kind);
+    const named = namesSites(x), shut = named && veiled(eventKey(x));
+    const subject = shut ? veil(subjectOf(x)) : subjectOf(x), detail = shut ? veil(x.detail) : x.detail;
     const li = el("li", null, "k-" + String(x.kind).replace(/[^a-z]/g, ""));
     const ic = el("span", null, "ic kc-" + color);
     ic.append(icon(sym));
     const txt = el("div", null, "txt");
-    txt.append(el("div", subjectOf(x) || label, "t1"));
+    txt.append(el("div", subject || label, "t1"));
     const t2 = el("div", null, "t2");
     t2.append(el("span", label, "kl kc-" + color));
-    if (x.detail) t2.append(x.detail);
+    if (detail) t2.append(detail);
     txt.append(t2);
     const tm = parseTime(x.time);
     li.append(ic, txt, el("span", tm ? clock.format(tm) : "", "time"));
-    li.title = label + (x.subject ? " · " + subjectOf(x) : "") + (x.detail ? "\n" + x.detail : "");
+    li.title = label + (subject ? " · " + subject : "") + (detail ? "\n" + detail : "");
+    if (named) peek(li, eventKey(x));
     ul.append(li);
   }
 }
@@ -421,14 +450,26 @@ function renderLog() {
 
 async function loadList() {
   try {
-    const r = await api("GET", "/api/list");
-    const net = ((r && r.networks) || []).find((x) => x.current);
-    listEntries = net ? net.entries || [] : null;
-  } catch (e) { listEntries = null; }
+    // The answer held is named (rev): unchanged, the service sends no list.
+    // The name is only ever written together with its list (two requests
+    // can pass each other).
+    const r = await api("GET", "/api/list" + (listRev ? "?rev=" + encodeURIComponent(listRev) : "")) || {};
+    if (!r.same) {
+      listRev = r.rev || "";
+      const net = (r.networks || []).find((x) => x.current);
+      listEntries = net ? net.entries || [] : null;
+    }
+  } catch (e) { return; }
   renderList();
 }
 
+let listDrawn = "";
 function renderList() {
+  if ($("pane-list").hidden) return; // showTab draws it
+  // Again only when it changed, or its times did ("5 minutes ago").
+  const now = JSON.stringify([listRev || listEntries, query, sites.hide, [...sites.shown], Math.floor(Date.now() / 60000)]);
+  if (now === listDrawn) return;
+  listDrawn = now;
   const ul = $("list");
   ul.replaceChildren();
   const all = listEntries || [];
@@ -456,7 +497,7 @@ function renderList() {
     const ic = el("span", null, "ic " + (manual ? "kc-gray" : "kc-green"));
     ic.append(icon(manual ? "i-person" : "i-seal"));
     const txt = el("div", null, "txt");
-    txt.append(el("div", e.domain, "t1"));
+    txt.append(el("div", veiled(e.domain) ? DOTS : e.domain, "t1"));
     const added = parseTime(e.added);
     txt.append(el("div", sourceLabel(e.source) + (added ? " · " + ago(added) : ""), "t2"));
     li.append(ic, txt, el("span", e.engine || T("ilk motor", "first engine"), "cap"));
@@ -465,6 +506,7 @@ function renderList() {
     const c = parseTime(e.checked);
     if (c) help += T("\nSon kontrol: ", "\nLast check: ") + dateTime.format(c);
     li.title = help;
+    peek(li, e.domain);
     ul.append(li);
   }
 }
@@ -483,6 +525,7 @@ function showTab(t) {
   }
   $("pane-log").hidden = t !== "log";
   $("pane-list").hidden = t !== "list";
+  renderList();
   $("pane-coffee").hidden = t !== "coffee";
 }
 for (const b of document.querySelectorAll(".m-seg [data-tab]")) b.onclick = () => showTab(b.dataset.tab);
@@ -514,6 +557,7 @@ async function loadSetup() {
     const r = await api("GET", "/api/tray");
     tray = r.actions || [];
     setup = r.setup === undefined ? null : r;
+    setHide(r.hide);
   } catch (e) { /* the last answer stands */ }
   // A setup action that failed while this window was hidden (it closes
   // itself after half a minute out of sight): the tray app kept what was
@@ -623,6 +667,10 @@ function fitQR() {
 new ResizeObserver(fitQR).observe($("pane-coffee"));
 for (const b of document.querySelectorAll("#pane-coffee [data-qr]")) b.onclick = () => showQR(b.closest("li"));
 $("qrback").onclick = () => showQR(null);
+$("star").onclick = () => {
+  if (tray.includes("repo")) trayAct("repo");
+  else window.open($("star").dataset.url, "_blank", "noopener");
+};
 $("sponsor").onclick = () => {
   if (tray.includes("sponsor")) trayAct("sponsor");
   else window.open($("sponsor").dataset.url, "_blank", "noopener");
@@ -765,6 +813,11 @@ pop.onclick = async (e) => {
   $("installtext").textContent = WIN ? T("Kurmak için indirdiğiniz klasördeki \"AutoDPI Setup\" programını açın (klasörün tamamı çıkarılmış olmalı).", "To install, open \"AutoDPI Setup\" in the folder you downloaded (the whole folder must be extracted).") : T("Kurmak için AutoDPI uygulamasını açıp Kur'a basın.", "To install, open the AutoDPI app and press Install.");
   nameShutdown();
   refresh();
-  setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 3000);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refresh(); });
+  let polling = false; // a slow service is not asked again before it has answered
+  setInterval(async () => {
+    if (polling || document.visibilityState !== "visible") return;
+    polling = true;
+    try { await refresh(); } finally { polling = false; }
+  }, 3000);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { loadSetup(); refresh(); } });
 })();

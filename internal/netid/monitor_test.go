@@ -3,7 +3,9 @@ package netid
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -140,7 +142,7 @@ func TestResolveDropsAnswerForUnpolledRoute(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m.poll(ctx) // provisional en0, lookup waiting
-	fp := m.fp
+	fp := m.attach + "|" + m.gwMAC
 	f.setRoute("en5|172.20.10.1") // moved, not polled
 	close(f.block)                // the lookup answers for en5: AS 15897
 	time.Sleep(200 * time.Millisecond)
@@ -160,6 +162,21 @@ func TestResolveDropsAnswerForUnpolledRoute(t *testing.T) {
 	m.mu.RUnlock()
 	if got.Key != "asn:9121" {
 		t.Fatalf("en0's fingerprint cached as %+v", got)
+	}
+
+	// The next router has the same address, and is not in the ARP table yet
+	// when the answer comes: no MAC is no sign of being the one asked about.
+	f = &fakeNet{route: "en0|192.168.1.1", asn: map[string]int{"en0|192.168.1.1": 34984}, block: make(chan struct{})}
+	m = f.monitor()
+	var mac atomic.Value
+	mac.Store("aa:aa")
+	m.mac = func(string) string { return mac.Load().(string) }
+	m.poll(ctx)
+	mac.Store("")
+	close(f.block)
+	time.Sleep(200 * time.Millisecond)
+	if c := m.Current(); !c.Provisional {
+		t.Fatalf("named after the network behind another router: %+v", c)
 	}
 }
 
@@ -191,4 +208,119 @@ func TestCacheIsSafeUnderFlapping(t *testing.T) {
 		m.poll(ctx)                                   // ...while poll looks A up in the cache
 		wg.Wait()
 	}
+}
+
+// The lid is closed at home and opened behind another 192.168.1.1. The first
+// look may not see its MAC; what follows must not wait for the idle poll.
+func TestTheNextRouterAtTheSameAddressIsSeenSoon(t *testing.T) {
+	f := &fakeNet{route: "en0|192.168.1.1", asn: map[string]int{"en0|192.168.1.1": 9121}}
+	m := f.monitor()
+	m.Idle = time.Hour
+	var mac atomic.Value
+	mac.Store("aa:aa")
+	m.mac = func(string) string { return mac.Load().(string) }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+	waitFor(t, func() bool { return m.Current().Key == "asn:9121" })
+	f.setRoute("")
+	m.Poke()
+	waitFor(t, func() bool { return !m.Current().Online })
+	f.mu.Lock()
+	f.route, f.asn["en0|192.168.1.1"] = "en0|192.168.1.1", 34984
+	f.mu.Unlock()
+	mac.Store("")
+	m.Poke()
+	waitFor(t, func() bool { return m.Current().Online })
+	mac.Store("cc:cc")
+	waitFor2(t, 6*time.Second, func() bool { return m.Current().Key == "asn:34984" })
+}
+
+// Most home routers are 192.168.1.1, and right after joining the ARP table may
+// not have the router yet: what is known of such a network says nothing about
+// the next one that looks the same. Taken from the cache, the second network
+// was the first one, with its list, until the service was restarted.
+func TestARouterWithoutItsMACIsNotAKnownNetwork(t *testing.T) {
+	f := &fakeNet{route: "en0|192.168.1.1", asn: map[string]int{"en0|192.168.1.1": 9121, "en0|172.20.10.1": 15897}}
+	m := f.monitor()
+	var mu sync.Mutex
+	mac := ""
+	m.mac = func(string) string { mu.Lock(); defer mu.Unlock(); return mac }
+	seen := map[string]bool{}
+	see := func(route, late string) {
+		f.setRoute(route)
+		mu.Lock()
+		mac = ""
+		mu.Unlock()
+		m.poll(context.Background())
+		key := m.Current().GatewayKey
+		if !strings.HasPrefix(key, "gw:?") || seen[key] { // the store keeps no alias for these
+			t.Fatalf("%s seen without its MAC: %s, seen before: %v", route, key, seen[key])
+		}
+		seen[key] = true
+		mu.Lock()
+		mac = late // the ARP entry shows up a moment later
+		mu.Unlock()
+		m.poll(context.Background())
+	}
+	see("en0|192.168.1.1", "aa:aa")
+	waitFor(t, func() bool { return m.Current().Key == "asn:9121" })
+	see("en0|172.20.10.1", "bb:bb")
+	waitFor(t, func() bool { return m.Current().Key == "asn:15897" })
+	f.mu.Lock()
+	f.asn["en0|192.168.1.1"] = 34984 // somebody else's router, at another provider
+	f.mu.Unlock()
+	see("en0|192.168.1.1", "cc:cc")
+	waitFor(t, func() bool { return m.Current().Key == "asn:34984" })
+}
+
+// The provider says nothing about the router: back behind one that is known, of
+// the same provider, is a move all the same (the list is to be re-tested, the
+// resolver connections and a check under way belong to the line before).
+func TestAKnownRouterOfTheSameProviderIsAMove(t *testing.T) {
+	f := &fakeNet{route: "en0|192.168.1.1", asn: map[string]int{"en0|192.168.1.1": 9121, "en5|192.168.1.1": 9121}}
+	m := f.monitor()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, r := range []string{"en0|192.168.1.1", "en5|192.168.1.1"} {
+		f.setRoute(r)
+		m.poll(ctx)
+		waitFor(t, func() bool { return m.Current().Key == "asn:9121" })
+	}
+	moves := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.changes) }
+	n := moves()
+	f.setRoute("en0|192.168.1.1")
+	m.poll(ctx)
+	if m.Current().Iface != "en0" || moves() != n+1 {
+		t.Fatalf("on %s, %d changes told, want 1", m.Current().Iface, moves()-n)
+	}
+	m.poll(ctx)
+	if moves() != n+1 {
+		t.Fatal("staying is told as a move")
+	}
+}
+
+// The same router, now on another provider: a modem that went over to its
+// backup line, a phone that shares its mobile data instead of a Wi-Fi. Asked
+// again when the line comes back and when the computer returns to it.
+func TestTheSameRouterOnAnotherProvider(t *testing.T) {
+	f := &fakeNet{route: "en0|192.168.1.1", asn: map[string]int{"en0|192.168.1.1": 9121, "en1|10.0.0.1": 34984}}
+	m := f.monitor()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	provider := func(asn int) { f.mu.Lock(); f.asn["en0|192.168.1.1"] = asn; f.mu.Unlock() }
+	see := func(route string) { f.setRoute(route); m.poll(ctx) }
+	see("en0|192.168.1.1")
+	waitFor(t, func() bool { return m.Current().Key == "asn:9121" })
+
+	provider(15897)
+	see("")
+	see("en0|192.168.1.1")
+	waitFor(t, func() bool { return m.Current().Key == "asn:15897" })
+
+	provider(9121)
+	see("en1|10.0.0.1")
+	waitFor(t, func() bool { return m.Current().Key == "asn:34984" })
+	see("en0|192.168.1.1")
+	waitFor(t, func() bool { return m.Current().Key == "asn:9121" })
 }

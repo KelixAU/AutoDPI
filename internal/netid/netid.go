@@ -41,7 +41,8 @@ type Monitor struct {
 	// promises to Poke the monitor whenever the routing table changes, so the
 	// timer is only a safety net.
 	Idle time.Duration
-	// OnChange fires when the key changes, including provisional -> ASN.
+	// OnChange fires when the key changes, including provisional -> ASN, and
+	// when the router does: a known one of the same provider has the same key.
 	OnChange func(old, cur Info)
 	Log      *slog.Logger
 
@@ -51,17 +52,22 @@ type Monitor struct {
 	mac    func(gateway string) string
 	lookup func(ctx context.Context) (asn int, name string, err error)
 
+	// notifyMu makes a change of cur and its OnChange one step: the poll and
+	// the AS lookups call OnChange from their own goroutines, and a lookup's
+	// change handed on after a later poll's left the daemon on the network
+	// it had left. Taken before mu.
+	notifyMu sync.Mutex
+
 	mu     sync.RWMutex
 	cur    Info
-	fp     string // iface|gateway|mac at the last real change; keys cache
 	attach string // iface|gateway
 	gwMAC  string // the gateway's MAC once it was seen (it may show up late)
 	// epoch counts the attachments polled so far. An AS lookup speaks for the
-	// attachment of the epoch it was started in, and for no other: fp alone
-	// cannot tell, since a network left and joined again has the same fp.
+	// attachment of the epoch it was started in, and for no other: attach and
+	// gwMAC cannot tell, a network left and joined again has the same ones.
 	epoch      uint64
-	cache      map[string]Info
-	downLogged time.Time // poll goroutine only
+	cache      map[string]Info // by attach|gwMAC
+	downLogged time.Time       // poll goroutine only
 
 	wakeOnce sync.Once
 	wake     chan struct{}
@@ -162,11 +168,9 @@ func (m *Monitor) lookupASN(ctx context.Context) (int, string, error) {
 func (m *Monitor) poll(ctx context.Context) {
 	iface, gw, err := m.defaultRoute()
 	if err != nil {
-		cur := m.Current()
-		if cur.Online {
-			cur.Online = false
-			m.set(cur)
-		}
+		m.mu.Lock()
+		m.cur.Online = false
+		m.mu.Unlock()
 		if time.Since(m.downLogged) > 10*time.Minute { // say why, not just once (a long sleep is offline for hours)
 			m.downLogged = time.Now()
 			m.logger().Warn("no default route", "err", err)
@@ -186,28 +190,48 @@ func (m *Monitor) poll(ctx context.Context) {
 		}
 	} else {
 		m.attach, m.gwMAC = attach, mac
-		m.fp = attach + "|" + mac
 		m.epoch++
 	}
-	fp, epoch := m.fp, m.epoch
+	fp, epoch := attach+"|"+mac, m.epoch
 	known, cached := m.cache[fp] // resolve goroutines write it under mu
 	m.mu.Unlock()
 	if same {
-		if cur := m.Current(); !cur.Online {
-			cur.Online = true
-			m.set(cur)
+		m.mu.Lock()
+		back := !m.cur.Online
+		if back {
+			m.cur.Online = true
+			m.epoch++ // a lookup still trying starts over, with its quick tries
+			epoch = m.epoch
+		}
+		cur := m.cur
+		m.mu.Unlock()
+		if back {
+			// Another network can have its router at the same address, and
+			// right after joining the ARP table may lack it or still have the
+			// last one: half a minute on the wrong list until the next look.
+			time.AfterFunc(2*time.Second, m.Poke)
+			go m.resolve(ctx, epoch, cur)
 		}
 		return
 	}
 
 	netx.InvalidatePhysical()
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
 	if cached {
 		known.Online = true // we have a default route right now
 		old := m.set(known)
 		m.notify(old, known)
+		go m.resolve(ctx, epoch, known)
 		return
 	}
 	key := "gw:" + shortHash(fp)
+	if mac == "" {
+		// Any router at this address: a key of its own every time, and one the
+		// store keeps no alias for (oneRouter). What was learned behind one
+		// 192.168.1.1 before its AS was known was found again behind the next.
+		key = "gw:?" + shortHash(fp+time.Now().String())
+	}
 	prov := Info{
 		Key: key, Label: fmt.Sprintf("%s via %s", iface, gw),
 		Iface: iface, Gateway: gw, Provisional: true, Online: true, GatewayKey: key,
@@ -215,16 +239,20 @@ func (m *Monitor) poll(ctx context.Context) {
 	old := m.set(prov)
 	m.logger().Info("network changed", "iface", iface, "gateway", gw, "key", prov.Key)
 	m.notify(old, prov)
-	go m.resolve(ctx, fp, epoch, prov)
+	go m.resolve(ctx, epoch, prov)
 }
 
 func (m *Monitor) notify(old, cur Info) {
-	if old.Key != cur.Key && m.OnChange != nil {
+	if (old.Key != cur.Key || old.GatewayKey != cur.GatewayKey) && m.OnChange != nil {
 		m.OnChange(old, cur)
 	}
 }
 
 // resolve learns the AS number, retrying with backoff, and swaps the key once.
+// A network that is known is asked about as well when its line comes back or
+// the computer returns to it: the same router can be on another provider by
+// then (a modem's backup line, a phone sharing its Wi-Fi and then its mobile
+// data), and would have kept the first one's list.
 //
 // The lookup asks whichever network carries traffic while it runs, which need
 // not be prov's: the route may have moved and not been polled yet. Its answer
@@ -239,7 +267,7 @@ func (m *Monitor) notify(old, cur Info) {
 // a network whose lookups failed that long right after a restart kept its
 // gateway key until the next one (seen on Windows: "looking up the AS" for
 // good, and a list learned under the wrong key).
-func (m *Monitor) resolve(ctx context.Context, fp string, epoch uint64, prov Info) {
+func (m *Monitor) resolve(ctx context.Context, epoch uint64, prov Info) {
 	waits := []time.Duration{0, 2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 	for try := 0; ; try++ {
 		wait := 5 * time.Minute
@@ -279,25 +307,40 @@ func (m *Monitor) resolve(ctx context.Context, fp string, epoch uint64, prov Inf
 		if rerr == nil {
 			mac = m.gatewayMAC(gw)
 		}
+		m.notifyMu.Lock()
 		m.mu.Lock()
 		if m.epoch != epoch {
 			m.mu.Unlock()
+			m.notifyMu.Unlock()
 			return
 		}
-		if rerr != nil || iface+"|"+gw != m.attach || (mac != "" && m.gwMAC != "" && mac != m.gwMAC) {
+		// (The answer came through the router, so its MAC can be read now; one
+		// that cannot is no sign of being the same router.)
+		if rerr != nil || iface+"|"+gw != m.attach || (m.gwMAC != "" && mac != m.gwMAC) {
 			m.mu.Unlock()
+			m.notifyMu.Unlock()
 			m.logger().Debug("asn lookup raced a route change; asking again", "asn", asn)
 			continue
 		}
-		cached := info
-		cached.Online = true
-		m.cache[fp] = cached
+		if m.gwMAC == "" {
+			m.gwMAC = mac
+		}
+		// Without its MAC, 192.168.1.1 is any router: the next network behind
+		// one would be taken for this one, and keep its list.
+		if m.gwMAC != "" {
+			cached := info
+			cached.Online = true
+			m.cache[m.attach+"|"+m.gwMAC] = cached
+		}
 		old := m.cur
 		info.Online = old.Online // whether the route is up is the poll's to say
 		m.cur = info
 		m.mu.Unlock()
-		m.logger().Info("network identified", "key", info.Key, "label", info.Label)
+		if old.Key != info.Key {
+			m.logger().Info("network identified", "key", info.Key, "label", info.Label)
+		}
 		m.notify(old, info)
+		m.notifyMu.Unlock()
 		return
 	}
 }

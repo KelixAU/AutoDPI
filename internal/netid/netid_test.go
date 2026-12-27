@@ -38,8 +38,8 @@ func TestParseASName(t *testing.T) {
 }
 
 func TestOriginName(t *testing.T) {
-	n, err := originName(netip.MustParseAddr("88.240.12.7"))
-	if err != nil || n != "7.12.240.88.origin.asn.cymru.com" {
+	n, err := originName(netip.MustParseAddr("203.0.113.7"))
+	if err != nil || n != "7.113.0.203.origin.asn.cymru.com" {
 		t.Fatalf("%q %v", n, err)
 	}
 	if _, err := originName(netip.MustParseAddr("2001:db8::1")); err == nil {

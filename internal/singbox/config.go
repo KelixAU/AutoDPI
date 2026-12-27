@@ -3,6 +3,7 @@
 package singbox
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -22,7 +23,6 @@ const (
 	TLSRecord  Kind = "tlsrec"   // sing-box tls_record_fragment
 	TLSSegment Kind = "tlsfrag"  // sing-box tls_fragment
 	TLSSpoof   Kind = "tlsspoof" // sing-box tls_spoof: decoy ClientHello first (root only)
-	WireGuard  Kind = "wg"       // WireGuard endpoint (WARP), tier 2
 )
 
 type Engine struct {
@@ -33,16 +33,6 @@ type Engine struct {
 
 // Addr is where the observer reaches this engine.
 func (e Engine) Addr() string { return fmt.Sprintf("127.0.0.1:%d", e.Port) }
-
-// Peer settings for the optional WARP tier, as found in a wgcf profile.
-type WireGuardProfile struct {
-	PrivateKey string
-	Addresses  []string
-	MTU        int
-	PublicKey  string
-	Endpoint   string // host
-	Port       int
-}
 
 type Options struct {
 	Engines      []Engine // ladder order; the first is the default for unassigned entries
@@ -58,15 +48,13 @@ type Options struct {
 	Tun           bool // capture the system; otherwise TestPort serves a mixed inbound
 	TestPort      int
 	BlockQUIC     bool
-	IPv4Only      bool
 	IPv6          bool // the physical network has IPv6: capture it as well
 	StrictRoute   bool // TUN strict_route (Windows: WFP filters against multi-homed DNS leaks)
 	LogLevel      string
-	DirectProcs   []string // processes whose own traffic must never be captured
+	DirectProcs   []string // processes whose own traffic must never be captured (costly on macOS, see selfProcs)
 	DirectDomains []string // sites, with every name under them, that go out untouched (config direct_domains)
 	SpoofSNI      string   // decoy server name for TLSSpoof engines, default www.google.com
 	SpoofMethod   string   // how the server discards the decoy, default wrong-ack
-	WireGuard     *WireGuardProfile
 }
 
 const placeholder = "placeholder.invalid"
@@ -107,13 +95,19 @@ func writeSet(path string, domains []string) error {
 	if err != nil {
 		return err
 	}
+	b = append(b, '\n')
+	// A list change rewrites every engine's set; the ones that did not change
+	// are left alone, or sing-box reloads and re-parses each of them.
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, b) {
+		return nil
+	}
 	// Write-then-rename so sing-box never reads a half-written file.
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name()) // no-op after a successful rename
-	_, err = f.Write(append(b, '\n'))
+	_, err = f.Write(b)
 	if err == nil {
 		// The list is what the user visits: for sing-box, which runs as the
 		// daemon does, and for nobody else.
@@ -141,13 +135,16 @@ func renameRetry(from, to string) error {
 	return err
 }
 
-// selfProcs are the process names whose traffic sing-box must never capture.
-// Windows reports image names with their extension.
+// selfProcs are the programs sing-box has to be told to leave alone. None on
+// macOS: a rule that names one makes sing-box copy the system's whole socket
+// table for every connection and DNS question (measured: 2.4 ms of CPU each
+// instead of 0.7), and the service's own sockets go around the TUN by
+// themselves (netx.Dialer, netx.BindAddr). On Windows the rule is a second net.
 func selfProcs() []string {
 	if goos == "windows" {
 		return []string{"ciadpi.exe", "autodpi.exe"}
 	}
-	return []string{"ciadpi", "autodpi"}
+	return nil
 }
 
 // goos is the system the configuration is written for. A variable so that
@@ -183,6 +180,26 @@ func dohTag(i int) string {
 	return fmt.Sprintf("doh%d", i+1)
 }
 
+// lineKeepAlive is how long a connection sing-box holds may be quiet before a
+// keepalive goes out. After sing-box's own five minutes a phone's hotspot may
+// have dropped it without telling anyone, and the next lookup waited 10 s on a
+// dead one (seen: many dead after 3 to 7 quiet minutes, none with 60 s). A
+// program's own keepalive ends at the TUN; only this one reaches the line. Not
+// shorter: every probe may wake the phone's radio.
+const lineKeepAlive = "60s"
+
+// localNames are the names besides the local suffixes that only the network's
+// own resolver knows: single labels, the setup page of a router by the name
+// printed on it, and the reverse names of private addresses (RFC 6303). A
+// public resolver says there is no such name, or gives the maker's web site.
+// Another maker's router passes the question on, as it does without us.
+var localNames = []string{
+	`^[^.]+$`,
+	`(^|\.)(tplink[a-z]+\.net|(routerlogin|orbilogin|mywifiext)\.(net|com)|(router|repeater)\.asus\.com|asusrouter\.com|fritz\.box|homerouter\.cpe|hi\.link|speedport\.ip|tendawifi\.com|mwlogin\.net|miwifi\.com)$`,
+	`(^|\.)(10|168\.192|254\.169|(1[6-9]|2[0-9]|3[01])\.172)\.in-addr\.arpa$`,
+	`(^|\.)([cd]\.f|[89ab]\.e\.f)\.ip6\.arpa$`,
+}
+
 // dnsConfig builds the dns section. One resolver is used as is. With several,
 // every query goes to all of them at once (sing-box 1.14 "evaluate" +
 // "race"): the first usable answer (NOERROR or NXDOMAIN) is returned and the
@@ -207,7 +224,7 @@ func dohTag(i int) string {
 func dnsConfig(servers []string, localDNS string, localSuffixes []string) obj {
 	var list []any
 	for i, s := range servers {
-		list = append(list, obj{"type": "https", "tag": dohTag(i), "server": s})
+		list = append(list, obj{"type": "https", "tag": dohTag(i), "server": s, "tcp_keep_alive": lineKeepAlive})
 	}
 	dns := obj{"servers": list, "final": dohTag(0)}
 	var rules []any
@@ -215,7 +232,7 @@ func dnsConfig(servers []string, localDNS string, localSuffixes []string) obj {
 		dns["servers"] = append(list, obj{"type": "udp", "tag": "local", "server": ip.String()})
 		rules = append(rules,
 			obj{"domain_suffix": localSuffixes, "action": "route", "server": "local"},
-			obj{"domain_regex": []string{`^[^.]+$`}, "action": "route", "server": "local"}) // single-label names
+			obj{"domain_regex": localNames, "action": "route", "server": "local"})
 	}
 	if len(servers) < 2 {
 		if len(rules) > 0 {
@@ -253,18 +270,23 @@ func Build(o Options) ([]byte, error) {
 	}
 	// wrong-ack: measured on Vodafone TR (2026-12-02), discord.com opened
 	// 10 of 10 times with it and with wrong-md5, never with wrong-sequence
-	// or wrong-checksum, whose decoy the DPI box saw through. Of the two,
-	// a segment that acknowledges data never sent is one every TCP stack
-	// must drop (RFC 5961); an MD5 option a server does not expect may be
-	// ignored, and the decoy then taken as data.
+	// or wrong-checksum, whose decoy the DPI box saw through. sing-box sets
+	// the decoy's acknowledgment number 32767 below the one the server
+	// expects. A server that has sent nothing yet drops such a segment; RFC
+	// 5961 (5.2) lets a stack accept one that lies less than its largest
+	// send window back, and something between this machine and the server
+	// that ends the TCP connection itself may pass the decoy on as data
+	// (seen on a phone hotspot, 2026-12-15: the servers answered the decoy).
+	// The observer and the validator read such an answer as the engine
+	// failing, so the next engine takes the connection.
 	if o.SpoofMethod == "" {
 		o.SpoofMethod = "wrong-ack"
 	}
 
 	dns := dnsConfig(servers, o.LocalDNS, o.LocalSuffixes)
-	if o.IPv4Only {
-		dns["strategy"] = "ipv4_only"
-	}
+	// No AAAA answers: every name's flows are captured by the IPv4 side of
+	// the TUN (an IPv6 network's own addresses are still captured, o.IPv6).
+	dns["strategy"] = "ipv4_only"
 
 	capture := "test-in"
 	var inbounds []any
@@ -298,13 +320,21 @@ func Build(o Options) ([]byte, error) {
 	}
 
 	outbounds := []any{
-		obj{"type": "direct", "tag": "direct"},
+		// sing-box cuts a program off after 5 s without a connection; the
+		// system itself tries for a minute. On a phone's hotspot in a bad
+		// spell 14 of 40 were cut at 5 s, and the slowest that succeeded
+		// around the capture took 13.8 s. Not longer: a program that gives up
+		// does not end the attempt.
+		obj{"type": "direct", "tag": "direct", "connect_timeout": "15s", "tcp_keep_alive": lineKeepAlive},
+		// The engines' own connections: less than the observer waits (12 s).
+		// It takes an engine that says it could not connect as the sign to
+		// try the others, and one that only ran out of time as a slow line.
+		obj{"type": "direct", "tag": "engines", "connect_timeout": "10s", "tcp_keep_alive": lineKeepAlive},
 		obj{"type": "socks", "tag": "observer", "server": "127.0.0.1", "server_port": o.ObserverPort},
 	}
 
 	var retryRules, listRules []any
 	var ruleSets []any
-	var endpoints []any
 	for _, e := range o.Engines {
 		tag := RuleSetTag(e.Name)
 		ruleSets = append(ruleSets, obj{
@@ -335,28 +365,10 @@ func Build(o Options) ([]byte, error) {
 			retryRules = append(retryRules,
 				obj{"inbound": []string{in}, "ip_is_private": true, "action": "reject"},
 				with(obj{"inbound": []string{in}}),
-				obj{"inbound": []string{in}, "outbound": "direct"})
+				obj{"inbound": []string{in}, "outbound": "engines"})
 			listRules = append(listRules,
 				with(obj{"rule_set": []string{tag}}),
 				obj{"rule_set": []string{tag}, "outbound": "direct"})
-		case WireGuard:
-			if o.WireGuard == nil {
-				return nil, fmt.Errorf("singbox: engine %s needs a WireGuard profile", e.Name)
-			}
-			p := o.WireGuard
-			endpoints = append(endpoints, obj{
-				"type": "wireguard", "tag": e.Name,
-				"address": p.Addresses, "private_key": p.PrivateKey, "mtu": p.MTU,
-				"peers": []any{obj{
-					"address": p.Endpoint, "port": p.Port, "public_key": p.PublicKey,
-					"allowed_ips": []string{"0.0.0.0/0", "::/0"},
-				}},
-			})
-			inbounds = append(inbounds, obj{"type": "socks", "tag": in, "listen": "127.0.0.1", "listen_port": e.Port})
-			retryRules = append(retryRules,
-				obj{"inbound": []string{in}, "ip_is_private": true, "action": "reject"},
-				obj{"inbound": []string{in}, "outbound": e.Name})
-			listRules = append(listRules, obj{"rule_set": []string{tag}, "outbound": e.Name})
 		default:
 			return nil, fmt.Errorf("singbox: unknown engine kind %q", e.Kind)
 		}
@@ -367,15 +379,30 @@ func Build(o Options) ([]byte, error) {
 	rules = append(rules,
 		obj{"inbound": []string{capture}, "action": "sniff"},
 		obj{"port": []int{53}, "action": "hijack-dns"},
+		// sing-box forgets a socket after 10 s (STUN) or 30 s (port 443) of
+		// silence, and what it sends next leaves from another port. Calls,
+		// games and VPNs send a packet every 15 to 90 s, to an address that
+		// was dead by then: 5 minutes, as for other UDP. Not QUIC, which moves
+		// by itself and of which a browser opens hundreds.
+		obj{"type": "logical", "mode": "and", "rules": []any{
+			obj{"network": []string{"udp"}},
+			obj{"protocol": []string{"quic"}, "invert": true},
+		}, "action": "route-options", "udp_timeout": "5m"},
 		obj{"port": []int{5353}, "network": []string{"udp"}, "outbound": "direct"},
-		obj{"process_name": procs, "outbound": "direct"},
-		obj{"ip_is_private": true, "outbound": "direct"},
 	)
+	if len(procs) > 0 {
+		rules = append(rules, obj{"process_name": procs, "outbound": "direct"})
+	}
+	rules = append(rules, obj{"ip_is_private": true, "outbound": "direct"})
 	if len(o.DirectDomains) > 0 {
 		// Before the list and the observer: a site the user said to leave
 		// alone is left alone also when it is on the list, and keeps its
 		// QUIC (the rule below would refuse it).
 		rules = append(rules, obj{"domain_suffix": o.DirectDomains, "outbound": "direct"})
+	}
+	tags := make([]string, len(o.Engines)) // every listed domain, whatever its engine
+	for i, e := range o.Engines {
+		tags[i] = RuleSetTag(e.Name)
 	}
 	if o.BlockQUIC {
 		// Only listed (blocked) domains lose QUIC, so their apps fall back to
@@ -383,12 +410,15 @@ func Build(o Options) ([]byte, error) {
 		// unreachable: a silent drop leaves a running QUIC stream (a YouTube
 		// video) hanging instead of failing over. Everything else keeps QUIC;
 		// the measured DPI does not inspect it.
-		tags := make([]string, len(o.Engines))
-		for i, e := range o.Engines {
-			tags[i] = RuleSetTag(e.Name)
-		}
 		rules = append(rules, obj{"rule_set": tags, "port": []int{443}, "network": []string{"udp"}, "action": "reject"})
 	}
+	// TLS to a listed site goes to the observer as well, which starts it at the
+	// engine the site is listed for and moves on to the others when that one
+	// does not open it (observer.Options.Listed). Sent straight to its engine
+	// here, a site whose engine stopped working on this path stayed closed
+	// until the next re-test. What is not TLS, and the other ports, stay with
+	// the list rules below.
+	rules = append(rules, obj{"rule_set": tags, "port": o.ObservePorts, "network": []string{"tcp"}, "protocol": []string{"tls"}, "outbound": "observer"})
 	rules = append(rules, listRules...)
 	rules = append(rules, obj{"port": o.ObservePorts, "network": []string{"tcp"}, "outbound": "observer"})
 
@@ -404,9 +434,6 @@ func Build(o Options) ([]byte, error) {
 			"rules":                   rules,
 			"final":                   "direct",
 		},
-	}
-	if len(endpoints) > 0 {
-		cfg["endpoints"] = endpoints
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

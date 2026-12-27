@@ -128,7 +128,7 @@ func TestOddRequests(t *testing.T) {
 	bodies := []string{"", "null", "{}", "[]", "0", `"x"`, "{", `{"domain":null}`, `{"domain":""}`, `{"domain":" \t"}`, `{"domain":5}`, `{"domain":{"a":1}}`, `{"host":"\u0000"}`, `{"host":["a"]}`, `{"Host":"` + strings.Repeat("a", 60000) + `"}`,
 		`{"state":"nonsense"}`, `{"name":"color","on":"yes"}`, `{"engines":null}`, `{"engines":[]}`, `{"engines":["tlsrec","tlsrec"]}`, `{"engines":[null]}`, `{"hedge_ms":-1}`, `{"hedge_ms":1e99}`, `{"hedge_ms":99999999999999999999}`, `{"doh_servers":["0.0.0.0"]}`, `{"doh_servers":["::"," 1.1.1.1 ","1.1.1.1"]}`, `{"doh_servers":["fe80::1%en0"]}`,
 		`{"local_domains":[".."]}`, `{"local_domains":["com"]}`, `{"direct_domains":["com.tr"]}`, `{"direct_domains":[""]}`, `{"language":"xx"}`, `{"spoof_sni":"4"}`, `{"spoof_sni":""}`, `{"auto_update":1}`, `{"auto_update":1,"auto_update":2,"x":1}`, "\xff\xfe", strings.Repeat("[", 60000), strings.Repeat("x", 70<<10)}
-	paths := []string{"/api/add", "/api/test", "/api/remove", "/api/lab", "/api/report", "/api/doctor", "/api/conflict", "/api/conflict/stop", "/api/menubar", "/api/show-state", "/api/proxy", "/api/proxy/clear", "/api/config",
+	paths := []string{"/api/add", "/api/test", "/api/remove", "/api/lab", "/api/report", "/api/doctor", "/api/conflict", "/api/conflict/stop", "/api/look", "/api/show-state", "/api/proxy", "/api/proxy/clear", "/api/config",
 		"/api/maint/restart", "/api/maint/..%2f..", "/api/maint/%00", "/api/update/install%20", "/api/update/" + strings.Repeat("a", 4000), "/api/tray/x", "/api/pause", "/api/open/reset"}
 	n := 0
 	for _, p := range paths {

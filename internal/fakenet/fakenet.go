@@ -54,13 +54,41 @@ func NewCensor(backend string, mode Mode, blocked func(string) bool) (*Censor, e
 		return nil, err
 	}
 	c := &Censor{ln: ln, Backend: backend, Blocked: blocked, Mode: mode, Seen: make(chan string, 64), conns: map[net.Conn]struct{}{}}
+	censors.Store(c.Addr(), true)
 	go c.serve()
 	return c, nil
+}
+
+// A Censor reads a segment with one Read. On a busy machine that read could
+// come after an engine's pause and get both of its segments, which no DPI on a
+// wire would, and the flow was reset. So a Censor says which flows it has taken
+// the first segment of, and the engine waits for that (nextSegment).
+var (
+	censors   sync.Map // address of every Censor
+	firstRead sync.Map // flowKey of those flows
+)
+
+func flowKey(censor, client net.Addr) string { return censor.String() + "|" + client.String() }
+
+// nextSegment returns once what was written to up will be read as a segment
+// of its own: after the pause, and where up is a Censor, once it has read.
+func nextSegment(up net.Conn) {
+	time.Sleep(60 * time.Millisecond)
+	key := flowKey(up.RemoteAddr(), up.LocalAddr())
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if _, ok := censors.Load(up.RemoteAddr().String()); !ok {
+			return // not a Censor, or one that has closed
+		}
+		if _, ok := firstRead.Load(key); ok {
+			return
+		}
+	}
 }
 
 func (c *Censor) Addr() string { return c.ln.Addr().String() }
 
 func (c *Censor) Close() {
+	censors.Delete(c.Addr())
 	c.ln.Close()
 	c.mu.Lock()
 	for k := range c.conns {
@@ -94,6 +122,7 @@ func (c *Censor) handle(k net.Conn) {
 	if err != nil {
 		return
 	}
+	firstRead.Store(flowKey(k.LocalAddr(), k.RemoteAddr()), true)
 	if name, perr := sni.Parse(buf[:n]); perr == nil && strings.HasSuffix(name, DecoySuffix) {
 		// The decoy: dropped before the server, and the flow is let be.
 		up, err := net.Dial("tcp", c.Backend)
@@ -224,6 +253,10 @@ type SplitEngine struct {
 	Rewrite map[string]string
 	Hits    chan string
 	Decoy   string // a name ending in DecoySuffix
+	// DecoyRaw, when set, is sent as the decoy instead of DecoyHello(Decoy):
+	// a whole ClientHello a server can answer, for a path on which the decoy
+	// is not dropped.
+	DecoyRaw []byte
 }
 
 func NewSplitEngine() (*SplitEngine, error) {
@@ -263,6 +296,7 @@ func (e *SplitEngine) handle(c net.Conn) {
 		return
 	}
 	defer up.Close()
+	firstRead.Delete(flowKey(up.RemoteAddr(), up.LocalAddr())) // an earlier flow from the same port
 	_ = socks.Reply(bc, socks.RepOK)
 	select {
 	case e.Hits <- target:
@@ -274,13 +308,17 @@ func (e *SplitEngine) handle(c net.Conn) {
 	if err != nil {
 		return
 	}
-	if e.Decoy != "" {
+	if e.DecoyRaw != nil {
+		_, _ = up.Write(e.DecoyRaw)
+		nextSegment(up)
+		_, _ = up.Write(first[:n])
+	} else if e.Decoy != "" {
 		_, _ = up.Write(DecoyHello(e.Decoy))
-		time.Sleep(60 * time.Millisecond) // its own segment
+		nextSegment(up)
 		_, _ = up.Write(first[:n])
 	} else if n > 1 {
 		_, _ = up.Write(first[:1])
-		time.Sleep(60 * time.Millisecond) // long enough that a busy machine does not coalesce the two segments in the censor's first read
+		nextSegment(up)
 		_, _ = up.Write(first[1:n])
 	} else {
 		_, _ = up.Write(first[:n])

@@ -36,9 +36,11 @@ struct NetInfo: Decodable, Equatable {
 
 struct ObserverStats: Decodable, Equatable {
     var conns: Int, direct: Int, fallback: Int, passthrough: Int
+    /// Opened by the engine the site is listed for; `fallback` is any other.
+    var listed = 0
 
     enum CodingKeys: String, CodingKey {
-        case conns = "Conns", direct = "Direct", fallback = "Fallback", passthrough = "Passthrough"
+        case conns = "Conns", direct = "Direct", fallback = "Fallback", passthrough = "Passthrough", listed = "Listed"
     }
 
     init(from d: Decoder) throws {
@@ -47,11 +49,25 @@ struct ObserverStats: Decodable, Equatable {
         direct = (try? c.decode(Int.self, forKey: .direct)) ?? 0
         fallback = (try? c.decode(Int.self, forKey: .fallback)) ?? 0
         passthrough = (try? c.decode(Int.self, forKey: .passthrough)) ?? 0
+        listed = (try? c.decode(Int.self, forKey: .listed)) ?? 0
     }
 
     init(conns: Int, direct: Int, fallback: Int, passthrough: Int) {
         self.conns = conns; self.direct = direct; self.fallback = fallback
         self.passthrough = passthrough
+    }
+}
+
+/// Cloudflare WARP as the last-resort engine. Its switch is on the settings page.
+struct WarpInfo: Decodable, Equatable {
+    /// The service starts and stops WARP: nothing else has to keep it running.
+    var managed: Bool
+
+    enum CodingKeys: String, CodingKey { case managed }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        managed = (try? c.decode(Bool.self, forKey: .managed)) ?? false
     }
 }
 
@@ -71,9 +87,10 @@ struct DaemonStatus: Decodable, Equatable {
     var update: UpdateInfo?
     /// Seconds left of a five-minute trial (daemon --for); 0 for the service.
     var trialLeft: Int = 0
+    var warp: WarpInfo?
 
     enum CodingKeys: String, CodingKey {
-        case version, pid, state, detail, uptime, network, entries, open, engines, observer, embedded, update
+        case version, pid, state, detail, uptime, network, entries, open, engines, observer, embedded, update, warp
         case singboxPID = "singbox_pid"
         case trialLeft = "trial_left"
     }
@@ -95,6 +112,7 @@ struct DaemonStatus: Decodable, Equatable {
         embedded = (try? c.decode(Bool.self, forKey: .embedded)) ?? false
         update = try? c.decode(UpdateInfo.self, forKey: .update)
         trialLeft = (try? c.decode(Int.self, forKey: .trialLeft)) ?? 0
+        warp = try? c.decode(WarpInfo.self, forKey: .warp)
     }
 
     init(version: String, pid: Int, state: String, detail: String, uptime: String, singboxPID: Int,
@@ -112,7 +130,10 @@ struct JournalEntry: Decodable, Identifiable, Equatable {
     var kind: String
     var subject: String
     var detail: String
-    var id: String { "\(time.timeIntervalSince1970)|\(kind)|\(subject)" }
+    // With the detail: the time is kept to the millisecond here, and every
+    // start writes two "state starting" entries within one (ForEach must not
+    // see an id twice).
+    var id: String { "\(time.timeIntervalSince1970)|\(kind)|\(subject)|\(detail)" }
 
     enum CodingKeys: String, CodingKey { case time, kind, subject, detail }
 
@@ -179,12 +200,19 @@ struct NetworkList: Decodable, Identifiable, Equatable {
 }
 
 struct ListResult: Decodable {
-    var networks: [NetworkList]
+    var networks: [NetworkList] = []
+    /// Names this answer; sent back with the next request, the service
+    /// answers `same` with no networks while nothing has changed.
+    var rev = ""
+    var same = false
+    init() {}
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         networks = (try? c.decode([NetworkList].self, forKey: .networks)) ?? []
+        rev = (try? c.decode(String.self, forKey: .rev)) ?? ""
+        same = (try? c.decode(Bool.self, forKey: .same)) ?? false
     }
-    enum CodingKeys: String, CodingKey { case networks }
+    enum CodingKeys: String, CodingKey { case networks, rev, same }
 }
 
 struct Empty: Decodable {}
@@ -193,6 +221,8 @@ private struct Envelope<T: Decodable>: Decodable {
     var ok: Bool
     var error: String?
     var data: T?
+    /// "busy": the service did not take the request at all (ipc.KindBusy).
+    var kind: String?
 }
 
 // MARK: - Errors
@@ -201,12 +231,20 @@ enum DaemonError: Error, Equatable {
     case notRunning(String)
     case denied(String)
     case io(String)
+    /// Every control slot of the service was taken: it is there, and it did
+    /// not take this request.
+    case busy(String)
     case daemon(String)
     case decode(String)
 
     var isUnreachable: Bool {
         switch self {
-        case .notRunning, .denied: return true
+        // .io: it took the connection and gave no answer (hung, or gone in
+        // the middle of one). Kept as reachable, the panel and the icon went
+        // on showing the last state it had answered with ("Active").
+        // .busy: no answer either. As a refusal the panel and the icon went
+        // on showing the last state too.
+        case .notRunning, .denied, .io, .busy: return true
         default: return false
         }
     }
@@ -217,6 +255,7 @@ enum DaemonError: Error, Equatable {
         case .notRunning: return loc("Servis çalışmıyor", "The service is not running")
         case .denied: return loc("Bu hesap AutoDPI'ı yönetemez", "This account cannot manage AutoDPI")
         case .io(let s): return loc("Bağlantı hatası: \(s)", "Connection error: \(s)")
+        case .busy: return loc("Servis şu an meşgul; biraz sonra yeniden deneyin", "The service is busy right now; try again in a moment")
         case .daemon(let s): return s
         case .decode(let s): return loc("Yanıt okunamadı: \(s)", "Unreadable reply: \(s)")
         }
@@ -226,7 +265,10 @@ enum DaemonError: Error, Equatable {
         switch self {
         case .notRunning(let p): return loc("Soket bulunamadı: \(p)", "Socket not found: \(p)")
         case .denied: return loc("AutoDPI bu Mac'te bütün hesaplar için çalışır. Durumunu yalnızca yönetici hesapları görebilir ve değiştirebilir.", "AutoDPI works for every account on this Mac. Only administrator accounts can see its state and change it.")
-        case .io(let s), .daemon(let s), .decode(let s): return s
+        // As the settings page says it; the reason is in the message, and
+        // .busy's own text is the service's, in English whatever the app is in.
+        case .io, .busy: return loc("Servis çalışıyor ama yanıtı gecikiyor; kendiliğinden yeniden denenecek.", "The service runs but its answer is late; this is tried again by itself.")
+        case .daemon(let s), .decode(let s): return s
         }
     }
 }
@@ -288,6 +330,7 @@ struct DaemonClient {
         let env: Envelope<T>
         do { env = try Self.decoder.decode(Envelope<T>.self, from: data) }
         catch { throw DaemonError.decode("\(error)") }
+        if !env.ok, env.kind == "busy" { throw DaemonError.busy(env.error ?? "") }
         if !env.ok { throw DaemonError.daemon(env.error ?? loc("bilinmeyen hata", "unknown error")) }
         guard let v = env.data else {
             if T.self == Empty.self, let e = Empty() as? T { return e }

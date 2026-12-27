@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -41,6 +42,7 @@ import (
 	"github.com/Shuushi0/AutoDPI/internal/sysx"
 	"github.com/Shuushi0/AutoDPI/internal/verdict"
 	"github.com/Shuushi0/AutoDPI/internal/version"
+	"github.com/Shuushi0/AutoDPI/internal/warp"
 )
 
 // Version is the release this daemon belongs to.
@@ -83,6 +85,25 @@ type candidate struct {
 	host   string
 	ip     netip.Addr
 	engine string
+	// listed is the engine host is listed for, when the flow was one to a
+	// listed name that another engine (engine) had to open.
+	listed string
+	// cut: the listed engine was cut more than once lately while engine opened
+	// the connection, so the second look asks engine first (see sawCut).
+	cut bool
+}
+
+// listView is the current network's list as the observer's hot path reads it:
+// one atomic load, no lock. It holds what the rule-set files hold (applyList).
+type listView struct {
+	entries map[string]listed // by listed domain
+	names   []string          // the engine ladder
+	direct  []string          // config direct_domains: never listed, whatever the list says
+}
+
+type listed struct {
+	engine int // index in listView.names
+	manual bool
 }
 
 type Daemon struct {
@@ -106,11 +127,38 @@ type Daemon struct {
 	dns       *sysdns.Manager // nil unless the TUN captures the system
 	dnsOld    *sysdns.Manager // dns_takeover off: only gives back what an earlier run took
 
-	engGen  atomic.Uint64 // counts changes of an engine's port (checkPorts)
-	engMu   sync.RWMutex
-	engines []singbox.Engine // replaced as a whole, never changed in place (eng, checkPorts)
-	wg      *singbox.WireGuardProfile
-	obsPort int
+	engGen    atomic.Uint64 // counts changes of an engine's port (checkPorts)
+	capGen    atomic.Uint64 // counts starts and stops of the capture and the engines (retestHost)
+	retesting atomic.Bool   // retestAll is walking the list
+	sbErrs    atomic.Int64  // errors sing-box printed so far (helperTap)
+	capUp     atomic.Bool   // sing-box runs: the list counts for the observer (listedEntry)
+	engMu     sync.RWMutex
+	engines   []singbox.Engine // replaced as a whole, never changed in place (eng, checkPorts)
+	warpProxy bool             // the warp engine is the installed WARP client's local proxy
+	warpMu    sync.Mutex       // one change to the WARP client and its config keys at a time
+	obsPort   int
+
+	// warpOut: what listens on WARP's proxy port is not WARP's own proxy, or
+	// nothing does. Its sites go the unlisted way and the observer does not
+	// offer it (see watchWarp).
+	warpOut    atomic.Bool
+	warpListed atomic.Bool // a site is listed for it on this network
+	// watchWarp's goroutine only.
+	warpAsked time.Time // when it last looked
+	warpSeen  time.Time // when it last looked who listens there
+	warpHeld  bool      // something took a connection there then
+
+	// See warprest.go. warpSeen and warpHeld are under warpMu there.
+	warpUp      atomic.Bool  // WARP's own proxy is there
+	warpAsleep  atomic.Bool  // its service was stopped
+	warpOurs    atomic.Bool  // it was found in its proxy mode
+	warpSlept   atomic.Int64 // when it was last seen stopped (UnixNano)
+	warpUsed    atomic.Int64 // when it was last asked for (UnixNano)
+	warpLook    atomic.Int64 // it is not looked at again before (UnixNano)
+	warpStartMu sync.Mutex
+	warpStart   chan struct{}        // closed when the start under way ends; nil: none is
+	warpNo      map[string]time.Time // names it did not open, and when (mu)
+	warpLogin   sync.Once            // its app no longer opens at sign-in
 
 	started   time.Time
 	stop      context.CancelFunc // ends Run; set by Run before the control socket opens
@@ -118,21 +166,34 @@ type Daemon struct {
 	restart   atomic.Bool        // Run returns ErrRestart instead of nil (maint restart)
 	quit      atomic.Bool        // maint shutdown: stay down
 	kick      chan struct{}
-	pauseKick chan struct{} // pause or resume: ciadpiLoop looks again at once
-	cands     chan candidate
-	retestGap time.Duration // pause between re-test probes
+	pauseKick chan struct{} // has ciadpiLoop look again at once
+	// See ondemand.go.
+	ciadpiListed atomic.Bool  // a site is listed for it on this network
+	ciadpiAsked  atomic.Int64 // when it was last asked for (UnixNano); 0: not on this network
+	ciadpiUp     atomic.Bool  // it runs and listens
+	listKey      string       // the network applyList last wrote the list of (listMu)
+	cands        chan candidate
+	retestGap    time.Duration // pause between re-test probes
+	// retestKick asks for a re-test of the list out of turn: the network or
+	// its gateway changed (kickRetest).
+	retestKick chan struct{}
 
 	// engage-loop only (no lock needed)
 	lastHealth   time.Time
 	lastProbe    time.Time // last active (probing) health check that passed
 	seenFlows    int64     // successful observer flows counted at the last check
 	seenArrived  int64     // flows that had arrived by then (see arrived)
+	seenErrs     int64     // errors sing-box had printed by then (sbErrs)
 	badChecks    int       // failed health checks in a row
+	badCapture   int       // ... the latest of them that failed through the capture alone, the line's own check having passed
 	slow         int       // how slow the line has been (checkWait): up a step per failed check
 	slowPasses   int       // passed checks since slow last changed: ten in a row take a step back
 	badSince     time.Time // when the current run of failed checks began
+	unproven     bool      // the capture has outlived a long outage or a move, and no check has passed since
 	dnsRetry     time.Time
+	dnsTaken     time.Time     // when it was last taken, or looked at for a change (engage loop only)
 	sbStarted    time.Time     // when the current capture was started
+	sbStopped    time.Time     // when the last one was stopped
 	verified     bool          // a probe through the capture passed since then
 	activeAt     time.Time     // when it was first verified
 	failOpens    int           // capture releases in a row, for the re-engage backoff
@@ -141,13 +202,15 @@ type Daemon struct {
 	sbEngGen     uint64        // the engine ports (engGen) the running capture was built with
 	sbV6         bool          // the running capture includes IPv6
 	sbGateway    string        // the gateway the running capture sends local names to
-	v6Diff       int           // passes in a row that read the opposite IPv6 state
+	v6Since      time.Time     // since when the passes have read the opposite IPv6 state
 	retryErr     string        // why the last start failed, shown while waiting to retry
 	toolSeen     bool          // a conflicting DPI tool ran on an earlier pass
+	toolLook     time.Time     // when conflict last looked for one
 	toolName     string        // its name, for status (under mu)
 	wasOffline   bool          // the last pass saw no default route
 	offlineSince time.Time     // since when a running capture has had none
 	lastPass     time.Time     // when the last pass began (wall and monotonic: their difference is sleep)
+	passDone     time.Time     // when it ended
 	wentOffline  time.Time     // when the default route was last seen to go
 	standbyAt    time.Time     // no new plumbing check before this while one keeps failing
 	standbyFails int           // failed plumbing checks in a row while waiting to engage
@@ -176,9 +239,14 @@ type Daemon struct {
 	judged      map[string]*judgment        // network|site -> last look and Suspect strikes
 	caches      map[string]*hoststate.Cache // network -> open names (see open.go)
 	badAt       time.Time                   // when a health check last failed; zero once one passes
+	soundFrom   time.Time                   // when the line last came back or answered again
 	badLine     bool                        // that check failed outside the capture too (see lineDown)
 	ciadpiOut   bool                        // ciadpi is not running: its sites are not listed for it (see engineWatch)
 	unopened    map[string]*Unopened        // sites no path could open lately, for the page (see rememberUnopened)
+	passedOver  map[string]time.Time        // network|domain -> when an engine ahead of its own last failed it (see keepsEngine)
+	moveSeen    map[string]time.Time        // network|domain|engine -> when that engine was first seen to time out (see secondLook)
+	cuts        map[string]*judgment        // name|engine -> connections cut on that engine lately (see sawCut)
+	slowWins    map[string]*judgment        // listed name -> hedge wins over its engine lately (see sawHedgeWin)
 	findings    []audit.Finding             // the system audit's latest result
 	everActive  bool                        // the capture was verified at least once since start
 	backingOff  bool                        // the last pass only waited out a failed capture
@@ -190,13 +258,14 @@ type Daemon struct {
 	spoofErrAt  time.Time                   // ... and when
 	sbAlive     bool                        // the supervisor's current sing-box process has not exited
 	sbUpSince   time.Time                   // ... and when it was started
-	endCheck    context.CancelFunc          // ends the health check under way, nil without one
+	endCheck    context.CancelFunc          // ends the check under way (checkContext), nil without one
 	selfBroken  bool                        // the last plumbing check failed at the daemon's own observer
 	auditSig    string                      // what the log last said about it
 
 	auditKick chan struct{}
 
 	openCur atomic.Pointer[netCache] // the current network's open names, for the observer's hot path
+	listCur atomic.Pointer[listView] // the current network's list, for the same
 }
 
 // system is the daemon's view of the machine and the network. New fills in
@@ -208,18 +277,23 @@ type system struct {
 	foreignTunnel  func() (iface string, found bool)
 	conflict       func() (name string, found bool) // another DPI tool rewriting the same packets
 	tunUp          func() bool                      // our utun exists
+	attached       func() bool                      // the machine has an address on some network, default route or not; nil: not known, taken as yes
+	lineAnswers    func(ctx context.Context) bool   // the network's own resolver answers, around the capture; nil: taken as yes
+	bindAddr       func() (string, error)           // what ciadpi sends from to go around it (netx.BindAddr)
 	flows          func() int64                     // flows the capture carried successfully so far
 	arrived        func() int64                     // flows that asked for a server so far, carried or not; nil: not known
 	healthy        func(ctx context.Context) error  // what the capture depends on
 	captureHealthy func(ctx context.Context) error  // probes through the capture
+	captureAnswers func(ctx context.Context) bool   // the capture takes what is sent into it; asks nobody outside
 	keep           func(ctx context.Context, s supervise.Spec, onUp func(pid int))
-	check          func(ctx context.Context, key, host string, ips []netip.Addr, all bool) verdict.Verdict
+	check          func(ctx context.Context, key, host string, ips []netip.Addr, first string, all bool) verdict.Verdict
 	audit          func(ctx context.Context, watched []string, compare bool) []audit.Finding // nil: no audit
 }
 
 func New(cfg config.Config, p paths.Set, self string, log *slog.Logger) *Daemon {
-	routeCache, foreignCache := newRouteCache(), newForeignCache()
-	d := &Daemon{cfg: cfg, p: p, self: self, log: log, state: StateStarting, retestGap: 2 * time.Second, auditKick: make(chan struct{}, 1), pauseKick: make(chan struct{}, 1)}
+	tun := &memo[bool]{fn: func() bool { return netx.InterfaceWithIP(singbox.TunIP) != "" }}
+	d := &Daemon{cfg: cfg, p: p, self: self, log: log, state: StateStarting, retestGap: 2 * time.Second, retestKick: make(chan struct{}, 1), auditKick: make(chan struct{}, 1), pauseKick: make(chan struct{}, 1)}
+	foreignCache := newForeignCache(d.ownTun)
 	d.sys = system{
 		audit: func(ctx context.Context, watched []string, compare bool) []audit.Finding {
 			facts := audit.Collect(ctx)
@@ -235,17 +309,20 @@ func New(cfg config.Config, p paths.Set, self string, log *slog.Logger) *Daemon 
 			}
 			return d.mon.Current()
 		},
-		route:         routeCache.get,
+		route:         func() (string, string, error) { return netx.RecentDefaultRoute(netx.CacheTTL(2 * time.Second)) },
 		hasIPv6:       d.ipv6Works,
 		foreignTunnel: foreignCache.get,
 		conflict:      sysx.ConflictingTool,
-		tunUp:         func() bool { return netx.InterfaceWithIP(singbox.TunIP) != "" },
+		tunUp:         func() bool { return tun.get() || tun.fn() }, // "not there" is never kept: a start waits for it
+		attached:      func() bool { return netx.Attached(singbox.TunIP) },
+		lineAnswers:   d.lineAnswers,
+		bindAddr:      netx.BindAddr,
 		flows: func() int64 {
 			if d.obs == nil {
 				return 0
 			}
 			s := d.obs.Stats()
-			return s.Direct + s.Fallback
+			return s.Direct + s.Fallback + s.Listed
 		},
 		arrived: func() int64 {
 			if d.obs == nil {
@@ -256,6 +333,7 @@ func New(cfg config.Config, p paths.Set, self string, log *slog.Logger) *Daemon 
 		},
 		healthy:        d.healthy,
 		captureHealthy: d.captureHealthy,
+		captureAnswers: d.captureAnswers,
 		keep: func(ctx context.Context, s supervise.Spec, onUp func(int)) {
 			supervise.Keep(ctx, s, func(p *supervise.Proc) { onUp(p.PID()) })
 		},
@@ -273,26 +351,38 @@ func freePort() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
+// warpDirect says what the WARP client's own traffic is known by while its
+// proxy is an engine: its tunnel to Cloudflare must never be captured (see
+// warp.Processes).
+func (d *Daemon) warpDirect() (procs, domains []string) {
+	if !d.warpProxy {
+		return nil, nil
+	}
+	return warp.Processes(), warp.Domains()
+}
+
 func (d *Daemon) planEngines() error {
 	kinds := map[string]singbox.Kind{
-		"ciadpi": singbox.Socks, "tlsrec": singbox.TLSRecord, "tlsfrag": singbox.TLSSegment, "tlsspoof": singbox.TLSSpoof, "warp": singbox.WireGuard,
+		"ciadpi": singbox.Socks, "tlsrec": singbox.TLSRecord, "tlsfrag": singbox.TLSSegment, "tlsspoof": singbox.TLSSpoof,
 	}
-	for _, name := range d.cfg.Engines {
+	// The tunnel last, whatever the file says: see config.TunnelLast.
+	for _, name := range config.TunnelLast(d.cfg.Engines) {
+		if name == "warp" && d.cfg.WarpProxy() {
+			// The installed WARP client's own local proxy: a SOCKS5 engine
+			// somebody else runs. Its port is its own and is never moved;
+			// while WARP is not connected the engine refuses and is passed
+			// over like any engine that is down.
+			d.engines = append(d.engines, singbox.Engine{Name: name, Kind: singbox.Socks, Port: d.cfg.WarpProxyPort})
+			d.warpProxy = true
+			d.warpOut.Store(!d.runsWarp()) // until the first look finds WARP there (watchWarp)
+			continue
+		}
 		if name == "tlsspoof" && !sysx.IsRoot() {
 			d.log.Info("engine tlsspoof skipped: injecting the decoy needs root")
 			continue
 		}
 		if name == "warp" {
-			// A profile that cannot be used takes this one engine out, not
-			// the service: the others open what they open, and a daemon that
-			// refused to start here would be started again every ten seconds
-			// with nothing on screen but "not running".
-			wg, err := readWarp(d.cfg.WarpProfile)
-			if err != nil {
-				d.log.Error("engine warp skipped: its profile cannot be used", "file", d.cfg.WarpProfile, "err", err)
-				continue
-			}
-			d.wg = wg
+			continue // no WARP client's proxy to run on (config repairs this away)
 		}
 		port, err := freePort()
 		if err != nil {
@@ -301,18 +391,23 @@ func (d *Daemon) planEngines() error {
 		d.engines = append(d.engines, singbox.Engine{Name: name, Kind: kinds[name], Port: port})
 	}
 	if len(d.engines) == 0 {
-		return errors.New("no usable engine in the configured ladder")
+		// No engine of a hand-edited ladder can be used here (only tlsspoof,
+		// without root). Ending here was a start again every ten seconds for
+		// ever: as with a file that cannot be used at all, the defaults take
+		// over and status says so.
+		def := config.Default().Engines
+		if slices.Equal(d.cfg.Engines, def) {
+			return errors.New("no usable engine in the configured ladder")
+		}
+		d.log.Error("no usable engine in the configured ladder, using the default one", "engines", d.cfg.Engines)
+		if d.opt.ConfigErr == "" {
+			d.opt.ConfigErr = "no usable engine in the configured ladder"
+		}
+		d.cfg.Engines, d.warpProxy = def, false
+		d.warpOut.Store(false)
+		return d.planEngines()
 	}
 	return nil
-}
-
-func readWarp(file string) (*singbox.WireGuardProfile, error) {
-	f, err := os.Open(file)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return singbox.ParseWgcf(f)
 }
 
 // eng is the engine ladder as it is now.
@@ -373,11 +468,66 @@ func (d *Daemon) engineNames() []string {
 
 func (d *Daemon) observerEngines() []observer.Engine {
 	engines := d.eng()
-	out := make([]observer.Engine, len(engines))
-	for i, e := range engines {
-		out[i] = observer.Engine{Name: e.Name, Addr: e.Addr()}
+	warpOut := d.warpOut.Load()
+	out := make([]observer.Engine, 0, len(engines))
+	for _, e := range engines {
+		if warpOut && e.Name == "warp" {
+			continue // see watchWarp
+		}
+		o := observer.Engine{Name: e.Name, Addr: e.Addr(), Decoy: e.Kind == singbox.TLSSpoof, Tunnel: e.Name == "warp"}
+		switch {
+		case e.Name == "ciadpi":
+			o.Wake = d.wakeCiadpi
+		case e.Name == "warp" && d.runsWarp():
+			o.Wake, o.For, o.Resting = d.wakeWarp, d.warpFor, !d.warpUp.Load()
+		}
+		out = append(out, o)
 	}
 	return out
+}
+
+// listedEngine is the observer's per-flow question: the engine sni (lower-case
+// already) is listed for on the current network, "" when it is not listed.
+func (d *Daemon) listedEngine(sni string) string {
+	_, engine := d.listedEntry(sni)
+	return engine
+}
+
+// listedEntry is the list entry that decides name, by its domain, and the
+// engine it gives the name; both empty when name is not listed. An entry
+// covers the names under it. A manual entry decides before an automatic one
+// (the user's choice of engine), the nearest manual one where several cover
+// the name. Nothing is listed while the capture is down: what reaches the
+// observer then is the daemon's own checks, and an engine inside sing-box is
+// not there to carry them.
+func (d *Daemon) listedEntry(name string) (dom, engine string) {
+	v := d.listCur.Load()
+	if v == nil || len(v.entries) == 0 || !d.capUp.Load() {
+		return "", ""
+	}
+	for _, dd := range v.direct {
+		if domain.Covers(dd, name) {
+			return "", ""
+		}
+	}
+	autoDom, auto := "", -1
+	for h := name; ; { // from the name itself to ever broader domains
+		if e, ok := v.entries[h]; ok {
+			if e.manual {
+				return h, v.names[e.engine]
+			}
+			autoDom, auto = h, e.engine
+		}
+		dot := strings.IndexByte(h, '.')
+		if dot < 0 {
+			break
+		}
+		h = h[dot+1:]
+	}
+	if auto < 0 {
+		return "", ""
+	}
+	return autoDom, v.names[auto]
 }
 
 // resolve looks host up. A DNS server that filters (AdGuard, a family filter)
@@ -467,11 +617,22 @@ func (d *Daemon) Run(ctx context.Context, opt Options) error {
 		// also tries again to put it in place); ending here left people whose
 		// antivirus takes it with no service at all after the next start.
 		d.log.Error("going on without ciadpi", "err", err)
+	} else if errors.Is(err, embedded.ErrSingBox) {
+		// Nothing can be captured without it, but ending here was a start
+		// again every ten seconds, each writing its 20 MB anew, for as long
+		// as an antivirus takes it or the disk is full. The capture's own
+		// start tries again (restoreHelpers), minutes apart, and status says
+		// what is wrong.
+		d.log.Error("sing-box is not there", "err", err)
 	} else if err != nil {
 		return err
 	}
 	if d.st, err = store.Open(d.p.State); err != nil {
 		return err
+	}
+	if f := d.st.SetAside(); f != "" {
+		d.log.Error("the list file could not be read", "kept_as", f)
+		d.note("list-reset", "", "the list file could not be read and was set aside; the list starts empty")
 	}
 	if n, err := d.st.PruneEmpty(); err != nil {
 		d.log.Warn("prune empty networks", "err", err)
@@ -488,7 +649,9 @@ func (d *Daemon) Run(ctx context.Context, opt Options) error {
 		return err
 	}
 
-	d.dial = &netx.Dialer{Timeout: 12 * time.Second}
+	// The longest anything waits for a connection: the observer's first attempt
+	// on a poor line. Everything else sets a shorter time of its own.
+	d.dial = &netx.Dialer{Timeout: 30 * time.Second}
 	d.doh = netx.NewDoHServers(d.dial, d.cfg.DoHServers)
 	d.healthDoH = netx.NewDoHServers(d.dial, d.cfg.DoHServers)
 	d.mon = &netid.Monitor{DoH: d.doh, Log: d.log, OnChange: d.onNetChange}
@@ -499,7 +662,7 @@ func (d *Daemon) Run(ctx context.Context, opt Options) error {
 	}
 	d.applyList() // rule-set files must exist before sing-box ever starts
 
-	ln, err := (&net.ListenConfig{KeepAlive: 30 * time.Second}).Listen(ctx, "tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{KeepAlive: -1}).Listen(ctx, "tcp", "127.0.0.1:0") // on loopback the other end cannot vanish
 	if err != nil {
 		return err
 	}
@@ -511,8 +674,9 @@ func (d *Daemon) Run(ctx context.Context, opt Options) error {
 		Events:    d.onEvent,
 		Unopened:  d.onUnopened,
 		Mode:      d.mode,
+		Listed:    d.listedEngine,
 		Hedge:     time.Duration(d.cfg.HedgeMS) * time.Millisecond,
-		FirstByte: time.Duration(d.cfg.FirstByteMS) * time.Millisecond,
+		FirstByte: config.FirstByte,
 		Log:       d.log,
 
 		EscalateOnSilence: d.cfg.EscalateOnSilence,
@@ -552,6 +716,7 @@ func (d *Daemon) Run(ctx context.Context, opt Options) error {
 	spawn(func() { d.retestLoop(ctx) })
 	spawn(func() { d.upd.confirmLoop(ctx) })
 	spawn(func() { d.upd.loop(ctx) })
+	spawn(func() { d.warpLoop(ctx) })
 	if d.opt.TestPort == 0 {
 		spawn(func() { d.auditLoop(ctx) })
 	}
@@ -591,7 +756,18 @@ func (d *Daemon) Run(ctx context.Context, opt Options) error {
 	d.stopSingBox() // first: give the network back before anything else goes away
 	d.obs.Close()
 	wg.Wait()
-	d.releaseDNS() // again: the engage loop may have retaken it while stopping
+	d.stopSingBox() // again: the engage loop may have been starting it, or have retaken the resolver
+	if d.quit.Load() && !d.restart.Load() && d.runsWarp() && warp.Find() != "" {
+		// AutoDPI stays off: the WARP app would find no service to talk to.
+		c, stop := context.WithTimeout(context.Background(), 8*time.Second)
+		if d.lockWarp(c) { // it may be on its way to rest
+			if err := warp.Restore(c); err != nil {
+				d.log.Warn("WARP's service could not be started again", "err", err)
+			}
+			d.warpMu.Unlock()
+		}
+		stop()
+	}
 	if ctlErr == nil {
 		// An orderly stop, a restart from the settings page included, is not
 		// the new version failing. (After an install or a rollback there is
@@ -616,19 +792,22 @@ var (
 // actions) starts it again, while `maint shutdown` returns nil and stays down.
 var ErrRestart = errors.New("restart requested")
 
-// ciadpiLoop keeps ciadpi running while the service is not paused: a pause
-// gives all traffic back, so the proxy goes too.
+// ciadpiLoop keeps ciadpi running while it is wanted (ondemand.go) and the
+// service is not paused: a pause gives all traffic back, so the proxy goes too.
 //
-// It sleeps until something happens: pause and resume wake it (pauseKick),
-// with a slow tick as a safety net, instead of a fast tick looking at the
-// pause all the time.
+// It sleeps until something happens: every such change wakes it (pauseKick),
+// with a slow tick as a safety net, instead of a fast tick looking all the
+// time.
+//
+// ciadpi keeps the address it was started with. When this computer has got
+// another one, every connection through it is refused, so it is started again.
 func (d *Daemon) ciadpiLoop(ctx context.Context) {
 	isCiadpi := func(e singbox.Engine) bool { return e.Name == "ciadpi" }
 	for {
-		for d.st.Paused() {
+		for d.st.Paused() || !d.ciadpiWanted() {
 			select {
 			case <-d.pauseKick:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Minute):
 			case <-ctx.Done():
 				return
 			}
@@ -639,7 +818,16 @@ func (d *Daemon) ciadpiLoop(ctx context.Context) {
 		// another program failed with "address already in use" for good.
 		backoff := time.Second
 		var watch engineWatch
-		for !d.st.Paused() && ctx.Err() == nil {
+		for !d.st.Paused() && d.ciadpiWanted() && ctx.Err() == nil {
+			from, err := d.sys.bindAddr()
+			if err != nil { // no network yet: a route or an address coming wakes this
+				select {
+				case <-d.pauseKick:
+				case <-time.After(monitorIdle):
+				case <-ctx.Done():
+				}
+				continue
+			}
 			d.restoreHelpers(d.bins.Ciadpi)
 			d.checkPorts(isCiadpi) // it is not running: its port may have gone to someone else
 			port := 0
@@ -648,15 +836,24 @@ func (d *Daemon) ciadpiLoop(ctx context.Context) {
 					port = e.Port
 				}
 			}
-			spec := d.ciadpiSpec(port)
+			spec := d.ciadpiSpec(port, from)
 			started := time.Now()
 			p, err := supervise.Start(spec)
 			if err != nil {
 				spec.Log.Error(supervise.MsgStartFailed, "proc", spec.Name, "err", err)
 			} else {
-				running := true
+				running, moved := true, false
 				back := time.NewTimer(engineBackAfter) // up this long: its sites come back
-				for running && !d.st.Paused() && ctx.Err() == nil {
+				tick := time.NewTicker(monitorIdle)
+				look := ciadpiWakeMax
+				for running && !moved && !d.st.Paused() && d.ciadpiWanted() && ctx.Err() == nil {
+					// Again at every kick (wakeCiadpi) while it took longer
+					// than that, on a slow disk right after boot: every attempt
+					// waited its full time for a ciadpi that was long there.
+					if !d.ciadpiUp.Load() {
+						d.ciadpiUp.Store(listening(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), p.Done(), look))
+						look = time.Second
+					}
 					select {
 					case <-p.Done():
 						running = false
@@ -666,13 +863,27 @@ func (d *Daemon) ciadpiLoop(ctx context.Context) {
 							d.setCiadpiOut(false)
 						}
 					case <-d.pauseKick:
+					case <-tick.C:
 					case <-ctx.Done():
 					}
+					// No address at all is a link that is down: wait for the next
+					// one. The old one may still work (the Wi-Fi, when the cable is
+					// plugged in), but nothing is open on it: sing-box ended it all.
+					// Left there, ciadpi would try this network's sites over the
+					// other line.
+					now, _ := d.sys.bindAddr()
+					moved = now != "" && now != from
 				}
 				back.Stop()
+				tick.Stop()
+				d.ciadpiUp.Store(false)
 				if running {
 					p.Stop(5 * time.Second)
-					break // paused or stopping
+					if moved {
+						d.engineGone()
+						continue
+					}
+					break // paused, not wanted any more, or stopping
 				}
 				// What failed while it was going down says nothing about the
 				// servers (see engineGone).
@@ -684,16 +895,23 @@ func (d *Daemon) ciadpiLoop(ctx context.Context) {
 			if watch.notRunning(time.Now()) {
 				d.setCiadpiOut(true)
 			}
-			select {
-			case <-time.After(backoff):
-			case <-ctx.Done():
+			wait := time.After(backoff)
+			for waiting := true; waiting; {
+				select {
+				case <-wait:
+					waiting = false
+				case <-d.pauseKick: // asked for again: no reason to try sooner; a pause is
+					waiting = !d.st.Paused()
+				case <-ctx.Done():
+					waiting = false
+				}
 			}
 			if ctx.Err() == nil && watch.notRunning(time.Now()) {
 				d.setCiadpiOut(true)
 			}
-			if backoff < 30*time.Second {
-				backoff *= 2
-			}
+			// As far apart as a broken sing-box's: where an antivirus takes the
+			// file, every try writes it again and is one more alarm.
+			backoff = min(2*backoff, brokenRetryMax)
 		}
 		if ctx.Err() != nil {
 			return
@@ -751,6 +969,7 @@ func (d *Daemon) setCiadpiOut(out bool) {
 	if !changed {
 		return
 	}
+	d.capGen.Add(1)
 	if out {
 		d.log.Warn("ciadpi is not running: its sites go the unlisted way until it is back")
 	} else {
@@ -762,7 +981,9 @@ func (d *Daemon) setCiadpiOut(out bool) {
 // engineLine is what status adds while ciadpi's sites are off it. Call with
 // d.mu held.
 func (d *Daemon) engineLine(T func(tr, en string) string) string {
-	if d.state != StateActive || !d.ciadpiOut {
+	// Not where no site is listed for it: nothing goes another way there, and
+	// it is not even tried again until something wants it (ondemand.go).
+	if d.state != StateActive || !d.ciadpiOut || !d.ciadpiListed.Load() {
 		return ""
 	}
 	return T("ciadpi çalışmıyor: ona bağlı siteler öteki motorlarla deneniyor",
@@ -773,8 +994,10 @@ func (d *Daemon) engineLine(T func(tr, en string) string) string {
 // carried at that moment failed with a close or a reset right after
 // connecting, which is also what a server turning them away looks like, and
 // the destination would be set aside for ten minutes although the engine
-// that opens it is back in a second.
+// that opens it is back in a second. A re-test whose probes ran into it is
+// dropped for the same reason: it moved the site to another engine for a day.
 func (d *Daemon) engineGone() {
+	d.capGen.Add(1)
 	if d.obs != nil {
 		d.obs.ForgetDead()
 	}
@@ -800,16 +1023,20 @@ func (d *Daemon) routeEvents(ctx context.Context, routes <-chan struct{}) {
 		}
 		d.mon.Poke()
 		d.kickReconcile()
+		d.kickCiadpi()
 	}
 }
 
-func (d *Daemon) ciadpiSpec(port int) supervise.Spec {
+func (d *Daemon) ciadpiSpec(port int, from string) supervise.Spec {
 	var user *supervise.Credential
 	if sysx.IsRoot() {
 		user = supervise.Nobody // the bypass engine never needs root (macOS; ignored on Windows)
 	}
-	args := []string{"-i", "127.0.0.1", "-p", strconv.Itoa(port), "-c", strconv.Itoa(d.cfg.MaxConn)}
-	args = append(args, d.cfg.CiadpiFields()...)
+	args := []string{"-i", "127.0.0.1", "-p", strconv.Itoa(port), "-c", strconv.Itoa(config.MaxConn)}
+	if from != "" {
+		args = append(args, "-I", from)
+	}
+	args = append(args, strings.Fields(config.CiadpiArgs)...)
 	return supervise.Spec{Name: "ciadpi", Path: d.bins.Ciadpi, Args: args, User: user, Self: d.self, Log: d.helperLog(), HardKill: true}
 }
 
@@ -849,12 +1076,44 @@ func (d *Daemon) applyList() {
 	defer d.listMu.Unlock()
 	key := d.sys.network().Key
 	names := d.engineNames()
-	by := d.st.ByEngine(key, names, names[0])
 	d.mu.Lock()
-	if d.ciadpiOut {
-		delete(by, "ciadpi") // see engineWatch
-	}
+	ciadpiOut := d.ciadpiOut // see engineWatch
 	d.mu.Unlock()
+	warpOut := d.warpOut.Load() // see watchWarp
+	warpRests := d.runsWarp() && !d.warpUp.Load()
+	by := map[string][]string{} // engine -> its domains, sorted: the rule-set files
+	view := &listView{entries: map[string]listed{}, names: names}
+	forCiadpi, forWarp := false, false
+	for _, dd := range d.cfg.DirectDomains {
+		if h, ok := domain.Normalize(dd); ok {
+			view.direct = append(view.direct, h)
+		}
+	}
+	for _, e := range d.st.List(key) {
+		i := max(slices.Index(names, e.Engine), 0) // an engine that is not there: the first, as ByEngine does
+		forCiadpi, forWarp = forCiadpi || names[i] == "ciadpi", forWarp || names[i] == "warp"
+		if (ciadpiOut && names[i] == "ciadpi") || (warpOut && names[i] == "warp") {
+			continue
+		}
+		view.entries[e.Domain] = listed{engine: i, manual: e.Source == store.SourceManual}
+		if warpRests && names[i] == "warp" {
+			// The observer starts WARP for it (wakeWarp). sing-box cannot, and
+			// what it sent to the port could reach any program listening there.
+			continue
+		}
+		by[names[i]] = append(by[names[i]], e.Domain)
+	}
+	d.listCur.Store(view)
+	d.warpListed.Store(forWarp)
+	if d.ciadpiListed.Swap(forCiadpi) != forCiadpi {
+		if !forCiadpi && d.ciadpiAsked.Load() == 0 && key == d.listKey {
+			// It may carry connections yet: it stays as if it had been asked
+			// for a while ago (ondemand.go).
+			d.ciadpiAsked.Store(time.Now().Add(-ciadpiRestAfter).UnixNano())
+		}
+		d.kickCiadpi()
+	}
+	d.listKey = key
 	for _, e := range d.eng() {
 		if err := singbox.WriteRuleSet(d.p.Run, e.Name, by[e.Name]); err != nil {
 			d.log.Error("write rule-set", "engine", e.Name, "err", err)
@@ -878,16 +1137,16 @@ func (d *Daemon) storeLoop(ctx context.Context) {
 	}
 }
 
-// checkContext is the context a health check runs under: pause ends it.
-// Checks take longest (up to 40 s) while the line does not answer, which is
-// when people press Pause, and the network was given back only once the check
-// was over.
+// checkContext is the context a health check or a look at IPv6 runs under:
+// pause ends it, and so does another network. Those looks take longest (up to
+// 40 s) while the line does not answer, which is when people press Pause or
+// change networks, and either then waited until the check was over.
 func (d *Daemon) checkContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	cctx, cancel := context.WithCancel(ctx)
 	d.mu.Lock()
 	d.endCheck = cancel
 	d.mu.Unlock()
-	if d.st != nil && d.st.Paused() { // paused before the line above: nobody else ends it
+	if d.netChanged.Load() || d.st != nil && d.st.Paused() { // before the line above: nobody else ends it
 		cancel()
 	}
 	return cctx, func() {
@@ -898,18 +1157,15 @@ func (d *Daemon) checkContext(ctx context.Context) (context.Context, context.Can
 	}
 }
 
-// kickPause wakes ciadpiLoop after a pause or resume, and ends a health check
-// that a pause finds under way.
+// kickPause wakes ciadpiLoop after a pause or resume, and ends the check that
+// a pause finds under way.
 func (d *Daemon) kickPause() {
 	d.mu.Lock()
 	if d.endCheck != nil && d.st.Paused() {
 		d.endCheck()
 	}
 	d.mu.Unlock()
-	select {
-	case d.pauseKick <- struct{}{}:
-	default:
-	}
+	d.kickCiadpi()
 }
 
 func (d *Daemon) kickReconcile() {
@@ -939,6 +1195,9 @@ func (d *Daemon) onNetChange(old, cur netid.Info) {
 	if d.obs != nil {
 		d.obs.ForgetDead() // what no path could open there says nothing about here
 	}
+	d.mu.Lock()
+	d.warpNo = nil
+	d.mu.Unlock()
 	if running {
 		d.applyList()
 	}
@@ -946,9 +1205,21 @@ func (d *Daemon) onNetChange(old, cur netid.Info) {
 	// same attachment finally being identified is not another network.
 	if !(old.Provisional && !cur.Provisional && cur.GatewayKey == old.Key) {
 		d.netChanged.Store(true)
+		// The network before may be up still (the Wi-Fi, when the cable is
+		// plugged in), and what was opened over it works: this one was named
+		// after that one's provider, and the health check asked over that line.
+		d.doh.Reset()
+		d.healthDoH.Reset()
+		d.mu.Lock()
+		if d.endCheck != nil {
+			d.endCheck()
+		}
+		d.mu.Unlock()
+		d.restCiadpi()
 	}
 	d.kickReconcile()
 	d.kickAudit()
+	d.kickRetest() // an engine that opens a site here may not open it there
 }
 
 func (d *Daemon) running() bool {
@@ -988,21 +1259,32 @@ func (d *Daemon) reconcile(ctx context.Context) {
 		d.mu.Lock()
 		d.backingOff, d.backoffHard = backingOff, backingOff && d.retryErr != ""
 		d.mu.Unlock()
+		d.passDone = time.Now()
 	}()
 	if d.netChanged.Swap(false) {
-		d.failOpens, d.retryAt, d.retryErr = 0, time.Time{}, ""
 		d.standbyAt, d.standbyFails = time.Time{}, 0
+		d.afresh()
+		d.checkSoon()
 	}
 	// The wall clock ran on while the monotonic one stood still: the machine
 	// slept. (A clock set forward reads the same and costs one early check.)
+	// On Windows both run on through sleep, and through the hibernation that
+	// "Shut down" is there: what tells it is that no pass came for so long, or
+	// that one took longer than any pass does.
 	now := time.Now()
 	if !d.lastPass.IsZero() {
-		if slept := now.Round(0).Sub(d.lastPass.Round(0)) - now.Sub(d.lastPass); slept > wakeGap {
+		slept := now.Round(0).Sub(d.lastPass.Round(0)) - now.Sub(d.lastPass)
+		slept = max(slept, now.Sub(d.passDone))
+		if pass := d.passDone.Sub(d.lastPass); pass > longestPass {
+			slept = max(slept, pass)
+		}
+		if slept > wakeGap {
 			d.log.Info("woke from sleep", "asleep", slept.Round(time.Second))
 			d.afterOutage(true)
 		}
 	}
 	d.lastPass = now
+	d.watchWarp(ctx)
 	online := d.sys.network().Online
 	switch {
 	case online && d.wasOffline:
@@ -1048,15 +1330,17 @@ func (d *Daemon) reconcile(ctx context.Context) {
 			d.setState(StateStandby, tool+" is running and rewrites the same packets; capture released")
 			return
 		}
-		// The default route is gone and stays gone: on a network that only
-		// has IPv6 left, say. The capture holds DNS at an address that cannot
-		// be reached and the checks below do not run while offline, so it
-		// would sit there "active" for good. A blip is waited out.
+		// The default route is gone and stays gone (a network that only has
+		// IPv6 left, say): the capture would sit there "active" for good,
+		// with DNS at an address that cannot be reached. A blip is waited
+		// out, and so is having no network at all: there is nothing to give
+		// the traffic back to, and a capture that comes up again later cuts
+		// what was just opened. (Not one whose sing-box has died.)
 		if online {
 			d.offlineSince = time.Time{}
 		} else if d.offlineSince.IsZero() {
 			d.offlineSince = time.Now()
-		} else if time.Since(d.offlineSince) > offlineRelease {
+		} else if time.Since(d.offlineSince) > offlineRelease && (d.sys.attached == nil || d.sys.attached() || !d.captureUp()) {
 			d.stopSingBox()
 			d.offlineSince = time.Time{}
 			d.setState(StateOffline, "no default route; capture released")
@@ -1113,18 +1397,25 @@ func (d *Daemon) reconcile(ctx context.Context) {
 			// The TUN must offer IPv6 exactly when the network does (see
 			// singbox tunIP6). A failed route lookup says nothing, and one
 			// differing reading may be a blip: rebuild only when two passes in
-			// a row agree that it changed.
+			// a row agree that it changed. IPv6 that went gets v6Back to
+			// return: after a drop of the link its address comes seconds after
+			// IPv4's, and every drop rebuilt the capture twice, which cut the
+			// connections that had outlived it.
 			// Local names go to the gateway the capture was built with; on
 			// another network that is someone else's router.
 			if gw := d.sys.network().Gateway; gw != "" && d.sbGateway != "" && gw != d.sbGateway {
 				d.note("capture", "sing-box", "gateway changed ("+gw+"), restarting capture")
 				d.stopSingBox()
+				d.kickRetest() // the same provider behind another router: the list stays, its engines may not
 				return
 			}
 			if v6, ok := d.networkIPv6(); ok {
-				if v6 == d.sbV6 {
-					d.v6Diff = 0
-				} else if d.v6Diff++; d.v6Diff >= 2 {
+				switch {
+				case v6 == d.sbV6:
+					d.v6Since = time.Time{}
+				case d.v6Since.IsZero():
+					d.v6Since = time.Now()
+				case v6 || time.Since(d.v6Since) >= v6Back:
 					d.note("capture", "sing-box", fmt.Sprintf("network IPv6 changed (%v), restarting capture", v6))
 					d.stopSingBox()
 					return
@@ -1167,6 +1458,14 @@ func (d *Daemon) reconcile(ctx context.Context) {
 			d.setState(StateStandby, "not engaging, health check failed: "+d.standbyWhy)
 			return
 		}
+		// Stopped to be built anew: "active" is over, and on a line that does
+		// not answer the check below takes half a minute, or two of them.
+		d.mu.Lock()
+		active := d.state == StateActive
+		d.mu.Unlock()
+		if active {
+			d.setState(StateStarting, "capture starting")
+		}
 		// Never take over DNS and TCP/443 unless the plumbing we depend on works.
 		cctx, done := d.checkContext(ctx)
 		defer done()
@@ -1181,10 +1480,7 @@ func (d *Daemon) reconcile(ctx context.Context) {
 		d.selfBroken = err != nil && strings.HasPrefix(err.Error(), observerSelfTest)
 		d.mu.Unlock()
 		if err != nil {
-			d.standbyFails++
-			d.standbyWhy = err.Error()
-			d.standbyAt = time.Now().Round(0).Add(min(standbyFirst<<min(d.standbyFails-1, 4), standbyMost))
-			d.setState(StateStandby, "not engaging, health check failed: "+err.Error())
+			d.standBy(err)
 			return
 		}
 		d.standbyAt, d.standbyFails = time.Time{}, 0
@@ -1198,35 +1494,53 @@ func (d *Daemon) reconcile(ctx context.Context) {
 		}
 		d.retryErr = ""
 		d.lastHealth, d.badChecks, d.badSince = time.Time{}, 0, time.Time{} // verify through the capture at once
-		d.sbStarted, d.verified = time.Now(), false
+		d.sbStarted, d.verified, d.unproven = time.Now(), false, false
 		d.setState(StateStarting, "capture starting")
 	}
 }
 
+// standBy waits without the capture until a check passes.
+func (d *Daemon) standBy(err error) {
+	d.standbyFails++
+	d.standbyWhy = err.Error()
+	d.standbyAt = time.Now().Round(0).Add(min(standbyFirst<<min(d.standbyFails-1, 4), standbyMost))
+	d.setState(StateStandby, "not engaging, health check failed: "+d.standbyWhy)
+}
+
 // How long the wall clock must have run ahead of the monotonic one between
-// two passes to count as sleep, and the wait between plumbing checks while
-// they keep failing in standby (15s, then every 30s). Variables so that tests
-// need not wait.
+// two passes, or no pass have come, to count as sleep, and the wait between
+// plumbing checks while they keep failing in standby (15s, then every 30s).
+// Variables so that tests need not wait.
 var (
 	wakeGap      = 20 * time.Second
+	longestPass  = 2 * time.Minute // on a line that does not answer a pass takes up to one
 	standbyFirst = 15 * time.Second
 	standbyMost  = 30 * time.Second
 )
 
+// afresh forgets what failed before, on another network or before a long
+// outage: the run of failed checks, and the wait after a release (up to 16
+// minutes, when somebody has just restarted the router because nothing works).
+// A capture that stayed has yet to show that it works here (unproven).
+func (d *Daemon) afresh() {
+	d.badChecks, d.badSince, d.unproven = 0, time.Time{}, true
+	d.failOpens, d.retryAt, d.retryErr = 0, time.Time{}, ""
+}
+
 // afterOutage is what the network coming back (a default route again, or the
 // machine waking) means for everything that was open or measured before:
 // the resolver connections are dead without knowing it, what failed then
-// proves nothing now, and the capture is checked at once, with a real probe,
+// proves nothing now, and the capture is checked anew, with a real probe,
 // instead of on the strength of flows that may be from before. (The capture
 // is not rebuilt for it: sing-box resets its own connections when the route
 // returns, and nothing measured so far shows it coming back stale.)
 //
 // long says the outage was a real one (the machine slept, or the route was
-// gone for as long as the fail-open brake takes). Only then does a run of
-// failed checks start afresh. On a link that drops for a few seconds again
-// and again (weak Wi-Fi, a phone hotspot) every return used to clear the
-// run, so a capture that passed nothing was never given back: three failed
-// checks over a minute and a half never came together.
+// gone for as long as the fail-open brake takes). Only then does everything
+// start afresh. On a link that drops for a few seconds again and again (weak
+// Wi-Fi, a phone hotspot) every return used to clear the run, so a capture
+// that passed nothing was never given back: three failed checks over a minute
+// and a half never came together.
 func (d *Daemon) afterOutage(long bool) {
 	d.doh.Reset()
 	if d.healthDoH != nil {
@@ -1237,21 +1551,31 @@ func (d *Daemon) afterOutage(long bool) {
 		d.obs.ForgetDead()
 	}
 	d.v6.expire()
-	d.lastHealth, d.lastProbe = time.Time{}, time.Time{}
 	if long {
-		d.badChecks, d.badSince = 0, time.Time{}
+		d.afresh()
 	}
-	d.offlineSince = time.Time{}
+	d.checkSoon()
+	d.offlineSince, d.v6Since = time.Time{}, time.Time{}
 	d.standbyAt, d.standbyFails = time.Time{}, 0
+	d.mu.Lock()
+	d.soundFrom = time.Now()
+	d.mu.Unlock()
 }
+
+// toolEvery is how often another DPI tool is looked for while none was seen.
+const toolEvery = 10 * time.Second
 
 // conflict reports another DPI-bypass program working on the same packets
 // (sysx.ConflictingTool). Like another tunnel it is not a failure: the daemon
 // waits in standby, without backoff, and engages once it is gone.
+//
+// Looking means listing every process there is: while none was running, not on
+// every pass.
 func (d *Daemon) conflict() string {
-	if d.sys.conflict == nil {
+	if d.sys.conflict == nil || !d.toolSeen && time.Since(d.toolLook) < toolEvery {
 		return ""
 	}
+	d.toolLook = time.Now()
 	name, _ := d.sys.conflict()
 	return name
 }
@@ -1293,11 +1617,30 @@ func (d *Daemon) releaseWait(why, state string, most time.Duration) {
 	d.setState(state, fmt.Sprintf("%s; capture released, retry in %s", why, wait))
 }
 
+// blockedAfter is how many releases in a row it takes until a capture that
+// never carried anything, on a line that is well, is put down to a program that
+// blocks it.
+const blockedAfter = 3
+
+// releaseBlocked is release for such a capture. Each attempt takes the internet
+// away for most of a minute, and with a firewall that stops sing-box that was
+// every sixteen minutes without end: the waits go on doubling, up to two hours.
+// A pause and resume, another network and a wake all try again at once.
+func (d *Daemon) releaseBlocked() {
+	d.stopSingBox()
+	d.retryErr = ""
+	wait := d.backoffUpTo(8)
+	d.setState(StateStandby, fmt.Sprintf("nothing gets through the capture, a firewall or antivirus may be blocking it; capture released, retry in %s", wait))
+}
+
 // backoff schedules the next capture attempt, exponentially later for every
 // failure in a row (30s .. 16m), and returns the wait.
-func (d *Daemon) backoff() time.Duration {
+func (d *Daemon) backoff() time.Duration { return d.backoffUpTo(5) }
+
+// backoffUpTo is backoff with at most that many doublings.
+func (d *Daemon) backoffUpTo(doublings int) time.Duration {
 	d.failOpens++
-	wait := 30 * time.Second << min(d.failOpens-1, 5)
+	wait := 30 * time.Second << min(d.failOpens-1, doublings)
 	// By the wall clock: a wait that began before the lid closed is over
 	// when it opens again, not sixteen waking minutes later.
 	d.retryAt, d.retryWait = time.Now().Round(0).Add(wait), wait
@@ -1305,9 +1648,9 @@ func (d *Daemon) backoff() time.Duration {
 }
 
 // captureHealthy probes through the capture itself with sockets that are not
-// pinned to the physical interface: a TLS handshake (TUN, sing-box stack and
-// outbound) and, in TUN mode, a DNS query to the resolver the system will be
-// pointed at (hijack-dns into DoH).
+// pinned to the physical interface: a TLS handshake (TUN, sing-box and, on
+// macOS, the observer behind it) and, in TUN mode, a DNS query to the resolver
+// the system will be pointed at (hijack-dns into DoH).
 func (d *Daemon) captureHealthy(ctx context.Context) error {
 	wait := d.checkWait()
 	cctx, cancel := context.WithTimeout(ctx, 3*wait+3*time.Second)
@@ -1323,13 +1666,34 @@ func (d *Daemon) captureHealthy(ctx context.Context) error {
 	if d.opt.TestPort != 0 {
 		return nil
 	}
-	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "udp", sysdns.Capture+":53")
-	}}
-	if _, err := r.LookupIPAddr(cctx, "example.com"); err != nil {
+	if err := askCapture(cctx, (&net.Dialer{}).DialContext, "udp"); err != nil {
 		return fmt.Errorf("DNS through the capture: %w", err)
 	}
 	return nil
+}
+
+// askCapture puts one DNS question through the capture, dialled with dial
+// over network. sing-box answers it itself, mostly from its cache.
+func askCapture(ctx context.Context, dial probe.Dial, network string) error {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dial(ctx, network, sysdns.Capture+":53")
+	}}
+	_, err := r.LookupNetIP(ctx, "ip4", "example.com") // no AAAA: sing-box answers those empty
+	return err
+}
+
+// captureAnswers reports whether the capture is there and takes packets and
+// connections: a DNS question over UDP and one over TCP. Neither leaves this
+// computer while sing-box has the answer, so it can be asked of a computer
+// nobody uses. What it does not say is whether anything gets out.
+func (d *Daemon) captureAnswers(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, d.checkWait())
+	defer cancel()
+	if d.opt.TestPort != 0 {
+		return askCapture(ctx, probe.ViaSocks(fmt.Sprintf("127.0.0.1:%d", d.opt.TestPort)), "tcp") == nil
+	}
+	dial := (&net.Dialer{}).DialContext
+	return askCapture(ctx, dial, "udp") == nil && askCapture(ctx, dial, "tcp") == nil
 }
 
 // probeTarget is one endpoint the TLS health probes try, with the name its
@@ -1398,14 +1762,90 @@ func (d *Daemon) healthy(ctx context.Context) error {
 	if h == nil { // before run sets it up (tests)
 		h = d.doh
 	}
-	if _, err := h.LookupIPv4Within(cctx, "example.com", wait); err != nil {
+	ips, err := h.LookupIPv4Within(cctx, tlsProbe, wait)
+	if err != nil {
 		return lineDown{fmt.Errorf("DoH (all resolvers): %w", err)}
 	}
 	p := &probe.Prober{Dial: probe.ViaSocks(fmt.Sprintf("127.0.0.1:%d", d.obsPort)), Timeout: wait}
 	if r := anyTLS(cctx, p, probeTargetsFor(d.cfg.DoHServers)); r.Outcome != probe.OK {
 		return fmt.Errorf(observerSelfTest+": %v", r)
 	}
+	line := &probe.Prober{Dial: d.dial.DialContext, Timeout: wait}
+	if web, err := h.LookupIPv4Within(cctx, loginProbe, wait); err == nil && loginPage(cctx, line, web[0].String(), ips[0].String()) {
+		return errLoginPage
+	}
 	return nil
+}
+
+// errLoginPage: the network wants its login page filled in first (a cafe, a
+// hotel). Where it lets the resolvers through all the same, everything looked
+// well, and the page could not be opened: its name is often known to the
+// network's own resolver only, and the public ones gave another address, from
+// where the network sent the browser to the page again ("too many redirects").
+var errLoginPage = errors.New("the network's login page is waiting")
+
+// loginProbe answers /generate_204 with an empty 204, over HTTP and HTTPS.
+const loginProbe = "cp.cloudflare.com"
+
+// tlsProbe is what is asked for over HTTPS. Another site: a network that
+// blocks only loginProbe would read as a login page for ever.
+const tlsProbe = "example.com"
+
+// loginPage reports whether the network answers in loginProbe's place (at web)
+// over HTTP and lets no HTTPS through to tlsProbe (at secure). Both: a filter
+// at a school or an office may answer the first for ever, and AutoDPI would
+// never engage there.
+func loginPage(ctx context.Context, line *probe.Prober, web, secure string) bool {
+	c := &http.Client{
+		Timeout: line.Timeout,
+		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return line.Dial(ctx, network, net.JoinHostPort(web, "80"))
+		}},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+loginProbe+"/generate_204", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode != http.StatusNoContent &&
+		line.TLS(ctx, net.JoinHostPort(secure, "443"), tlsProbe).Outcome != probe.OK && ctx.Err() == nil
+}
+
+// lineAnswers asks around the capture whether anything answers at all: the
+// network's own resolver, at its gateway, for a name nobody has asked for
+// before (an answer, "no such name" included, came over the line), and beside
+// it a web server on port 80, which a login page answers for. On Windows only
+// the second can: the capture's strict_route blocks port 53 for every program
+// but sing-box.
+func (d *Daemon) lineAnswers(ctx context.Context) bool {
+	gw := d.sys.network().Gateway
+	if gw == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.checkWait())
+	defer cancel()
+	answers := make(chan bool, 2)
+	go func() {
+		r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return d.dial.DialContext(ctx, "udp", net.JoinHostPort(gw, "53"))
+		}}
+		_, err := r.LookupIP(ctx, "ip4", fmt.Sprintf("%x.example.com.", time.Now().UnixNano()))
+		var de *net.DNSError
+		answers <- err == nil || errors.As(err, &de) && de.IsNotFound
+	}()
+	go func() {
+		c, err := d.dial.DialContext(ctx, "tcp", "1.1.1.1:80")
+		if err == nil {
+			c.Close()
+		}
+		answers <- err == nil
+	}()
+	return <-answers || <-answers
 }
 
 // checkWait is how long one request of a health check may take. A line that
@@ -1437,42 +1877,65 @@ const observerSelfTest = "observer self-test"
 const (
 	failOpenChecks = 3
 	failOpenAfter  = 90 * time.Second
+	// deadLineAfter is the same for a line that answers nobody. Not for ever:
+	// a network whose gateway answers no questions looks the same from here.
+	deadLineAfter = 5 * time.Minute
+	// neverAfter is how long a capture is given to pass its first check while
+	// the line passes its own each time. Such a capture has carried nothing,
+	// so there is nothing open to keep, and holding it for failOpenAfter cut a
+	// working internet for two minutes on every attempt. The time a start has
+	// to bring the capture up at all.
+	neverAfter = 30 * time.Second
 	// lostFlows is how many flows must have arrived without being carried,
 	// since the last check, before carried ones stop standing in for a probe.
 	lostFlows = 3
 )
+
+// checkEvery is the time between two health checks. A capture that is not
+// verified yet, or whose check just failed, is looked at again soon: a whole
+// period left the state on "starting" for half a minute after every start
+// (measured: 35 s against 2 s). Only the first few times, or a failing one
+// would be probed back to back until the fail-open brake ends it.
+func (d *Daemon) checkEvery() time.Duration {
+	if (!d.verified || d.badChecks > 0) && d.badChecks < verifyFast {
+		return verifyEvery
+	}
+	return healthEvery
+}
+
+// checkSoon has the capture checked with a real probe on the next pass, not on
+// this one: sing-box sees that the network is back after a second without a
+// route message, and a check before that failed after every drop of the link
+// (and had the line down as slow, and probed every half minute, for the five
+// minutes after it).
+func (d *Daemon) checkSoon() {
+	d.lastHealth, d.lastProbe = time.Now().Add(2*time.Second-d.checkEvery()), time.Time{}
+}
 
 // watch is the fail-open brake: when every check keeps failing (all resolvers
 // and the capture path, for at least failOpenAfter) the network is handed back
 // (with backoff) until things work again. Its first pass after a start is what
 // verifies the capture.
 func (d *Daemon) watch(ctx context.Context) {
-	// A capture that has not been verified yet is looked at again soon: its
-	// first check often runs before sing-box listens, and waiting a whole
-	// health period for the second left the state on "starting" for half a
-	// minute after every start and resume (measured: 35 s against 2 s).
-	// Only the first few: one that keeps failing goes back to the ordinary
-	// period, or it would be probed back to back (a DoH query and three TLS
-	// handshakes each time) until the fail-open brake ends it.
-	every := healthEvery
-	if !d.verified && d.badChecks < verifyFast {
-		every = verifyEvery
-	}
-	if time.Since(d.lastHealth) < every {
+	if time.Since(d.lastHealth) < d.checkEvery() {
 		return
 	}
 	d.lastHealth = time.Now()
 	if !d.sys.network().Online {
 		return // nothing to check; whether a failure run outlives this is afterOutage's call
 	}
-	// Flows the capture carried to a server since the last check prove the
-	// path works (TUN, sing-box, observer). Probing would add a DoH query and
-	// three TLS handshakes every healthEvery, mobile data included, so while
-	// real traffic keeps flowing the active probe runs only every probeEvery.
+	cctx, done := d.checkContext(ctx)
+	defer done()
+	// What happened since the last look often answers the question already.
+	// Asking the line costs TLS handshakes, mobile data and a phone's radio
+	// kept awake, so while it does, that is done only every probeEvery.
+	busy := false
 	if d.verified && d.sys.flows != nil {
-		n := d.sys.flows()
-		busy := n > d.seenFlows
-		// Carried flows say the path works only while most flows are carried.
+		carried, arrived, errs := d.seenFlows, d.seenArrived, d.seenErrs
+		d.countUse()
+		carried, arrived = d.seenFlows-carried, d.seenArrived-arrived
+		// Flows that were carried to a server prove the path (TUN, sing-box,
+		// observer), but only while most flows are carried.
 		// A connection that stops answering does so in the middle of a
 		// period: the flows from before it still counted as traffic, the
 		// check was skipped, and half a minute more went by before anything
@@ -1480,19 +1943,19 @@ func (d *Daemon) watch(ctx context.Context) {
 		// at 15:18:18). Flows that arrived and were not carried, more of
 		// them than were, take the shortcut away. (Some of them may only be
 		// under way; then this is one check more than needed.)
-		if d.sys.arrived != nil {
-			a := d.sys.arrived()
-			if lost := (a - d.seenArrived) - (n - d.seenFlows); lost >= lostFlows && lost > n-d.seenFlows {
-				busy = false
-			}
-			d.seenArrived = a
-		}
-		d.seenFlows = n
+		lost := arrived - carried
+		busy = carried > 0 && (d.sys.arrived == nil || lost < lostFlows || lost <= carried)
+		// Nobody opened anything, and sing-box had nothing to complain of (a
+		// name it could not look up, a connection it could not make): nobody
+		// is waiting. That the capture still takes what the next one opens
+		// is asked of it alone. This was the case that was checked most, day
+		// and night, with nobody at the computer.
+		quiet := d.sys.arrived != nil && arrived == 0 && carried == 0 && errs == d.seenErrs && d.slow == 0
 		// Not while checks are failing: then only a check that passes says
-		// the path works again.
-		if busy && d.badChecks == 0 && time.Since(d.lastProbe) < probeEvery {
+		// the path works again. And not right after an outage (lastProbe is
+		// zero): the flows may be from before it.
+		if d.badChecks == 0 && time.Since(d.lastProbe) < probeEvery && (busy || quiet && d.sys.captureAnswers(cctx)) {
 			d.recordHealth(nil)
-			d.badChecks, d.badSince = 0, time.Time{}
 			if time.Since(d.activeAt) > 10*time.Minute {
 				d.failOpens = 0
 			}
@@ -1500,10 +1963,9 @@ func (d *Daemon) watch(ctx context.Context) {
 		}
 	}
 	wait := d.checkWait() // what this check gave each request, for the log
-	cctx, done := d.checkContext(ctx)
-	defer done()
 	err := d.sys.healthy(cctx)
-	if err == nil {
+	through := err == nil // the line answered, around the capture: what fails now is the capture
+	if through {
 		err = d.sys.captureHealthy(cctx)
 	}
 	if cctx.Err() != nil {
@@ -1514,22 +1976,72 @@ func (d *Daemon) watch(ctx context.Context) {
 	// as flows. Left in the count, a failed check looked like traffic to the
 	// next pass, which then skipped its check and cleared the failures: the
 	// fail-open brake took seven minutes instead of a minute and a half.
-	if d.sys.flows != nil {
-		d.seenFlows = d.sys.flows()
-	}
-	if d.sys.arrived != nil {
-		d.seenArrived = d.sys.arrived()
+	d.countUse()
+	// A second look, seconds later, before what is open gets cut: behind a
+	// filter that answers HTTP for ever, one slow handshake reads the same.
+	// After a sleep or a move nothing is open.
+	if errors.Is(err, errLoginPage) && (d.unproven || d.badChecks > 0) {
+		d.log.Info("capture released: " + err.Error())
+		d.stopSingBox()
+		d.standBy(err)
+		return
 	}
 	if err != nil {
 		if d.badChecks == 0 {
 			d.badSince = time.Now()
 		}
 		d.badChecks++
+		if d.badChecks == 1 || !through {
+			d.badCapture = 0
+		}
+		if through {
+			d.badCapture++
+		}
 		d.slow, d.slowPasses = min(d.slow+1, 2), 0
 		d.log.Warn("health check failed", "n", d.badChecks, "for", time.Since(d.badSince).Round(time.Second), "wait", wait, "err", err)
-		if d.badChecks >= failOpenChecks && time.Since(d.badSince) >= failOpenAfter {
+		line := errors.As(err, new(lineDown)) && d.sys.lineAnswers != nil
+		late := d.badChecks >= failOpenChecks && time.Since(d.badSince) >= failOpenAfter
+		// Never verified, and each of these checks found the line well: see
+		// neverAfter. Not on the strength of the last check alone, and not
+		// when the line's own half failed in between: on a slow line that
+		// released captures that were only slow to pass their first check.
+		never := !d.verified && d.badCapture >= failOpenChecks && time.Since(d.sbStarted) >= neverAfter
+		// After a night's sleep, a long way without a network or a move nothing
+		// is open that a release could cut, and this may be a login page behind
+		// the same 192.168.1.1: it is not kept from opening for two minutes.
+		if late || never || line && d.unproven {
+			// A line that answers nobody, around the capture as well, is not
+			// helped by giving it back: that only cuts what would have outlived
+			// the stall. Resolvers that are blocked on a line that works are.
+			if line && !(late && busy) {
+				// Where nothing is open, not for long: behind a login page that
+				// only takes DNS over, nobody answers on Windows.
+				stay := time.Since(d.badSince) < deadLineAfter
+				if d.unproven {
+					stay = d.badChecks < failOpenChecks
+				}
+				if stay && !d.sys.lineAnswers(cctx) {
+					return
+				}
+				// It answers now: the stall may have ended since the resolvers
+				// were asked, and the release came just when all was well again.
+				// They get the longer time a slow line has by now (right after a
+				// wake it takes 4 to 7 s), and their answer is enough: the rest
+				// of the check has no time left on such a line.
+				again, end := context.WithTimeout(cctx, d.checkWait())
+				back := !errors.As(d.sys.healthy(again), new(lineDown))
+				end()
+				if back || cctx.Err() != nil {
+					return
+				}
+			}
+			failed := max(time.Since(d.badSince), time.Second).Round(time.Second) // refused at once is not "for 0s"
 			d.badChecks, d.badSince = 0, time.Time{}
-			d.release(fmt.Sprintf("fail-open: checks failing for %s: %v", failOpenAfter, err), StateStandby)
+			if never && d.failOpens >= blockedAfter {
+				d.releaseBlocked()
+				return
+			}
+			d.release(fmt.Sprintf("fail-open: checks failing for %s: %v", failed, err), StateStandby)
 		}
 		return
 	}
@@ -1544,19 +2056,24 @@ func (d *Daemon) watch(ctx context.Context) {
 			d.slow, d.slowPasses = d.slow-1, 0
 		}
 	}
-	d.badChecks, d.badSince = 0, time.Time{}
+	d.badChecks, d.badSince, d.unproven = 0, time.Time{}, false
 	d.lastProbe = time.Now()
+	if !d.verified {
+		d.verified, d.activeAt = true, time.Now()
+	} else if time.Since(d.activeAt) > 10*time.Minute {
+		d.failOpens = 0 // stable again: forget earlier failures
+	}
+}
+
+// countUse notes how far the counts of what the capture does have come.
+func (d *Daemon) countUse() {
 	if d.sys.flows != nil {
 		d.seenFlows = d.sys.flows()
 	}
 	if d.sys.arrived != nil {
 		d.seenArrived = d.sys.arrived()
 	}
-	if !d.verified {
-		d.verified, d.activeAt = true, time.Now()
-	} else if time.Since(d.activeAt) > 10*time.Minute {
-		d.failOpens = 0 // stable again: forget earlier failures
-	}
+	d.seenErrs = d.sbErrs.Load()
 }
 
 // recordHealth remembers the outcome of the latest health check for the
@@ -1573,6 +2090,9 @@ func (d *Daemon) recordHealth(err error) {
 			}
 		}
 	} else {
+		if !d.badAt.IsZero() {
+			d.soundFrom = time.Now()
+		}
 		d.badAt, d.badLine = time.Time{}, false
 	}
 }
@@ -1625,20 +2145,22 @@ func (d *Daemon) startSingBox(ctx context.Context) error {
 	// which its own loop looks after) leaves the count ahead of this one,
 	// and the next pass builds the capture again with the right port.
 	d.sbEngGen = d.engGen.Load()
-	d.sbV6, d.v6Diff = d.opt.TestPort == 0 && d.networkHasIPv6(), 0
+	d.sbV6, d.v6Since = d.opt.TestPort == 0 && d.networkHasIPv6(), time.Time{}
 	d.sbGateway = d.sys.network().Gateway
 	net := d.sys.network()
 	if _, err := d.st.Touch(net.Key, net.Label); err != nil {
 		return err
 	}
 	d.applyList()
+	warpProcs, warpDomains := d.warpDirect()
 	cfg, err := singbox.Build(singbox.Options{
 		Engines: d.eng(), ObserverPort: d.obsPort, RuleDir: d.p.Run,
 		Tun: d.opt.TestPort == 0, TestPort: d.opt.TestPort,
-		BlockQUIC: d.cfg.BlockQUIC, IPv4Only: d.cfg.IPv4Only, WireGuard: d.wg, SpoofSNI: d.cfg.SpoofSNI,
+		BlockQUIC: d.cfg.BlockQUIC, SpoofSNI: d.cfg.SpoofSNI,
 		IPv6: d.sbV6, DoH: d.cfg.DoHServers,
 		LocalDNS: d.sbGateway, LocalSuffixes: append(domain.LocalSuffixes(), d.cfg.LocalDomains...),
-		DirectDomains: d.cfg.DirectDomains,
+		DirectDomains: slices.Concat(warpDomains, d.cfg.DirectDomains),
+		DirectProcs:   warpProcs,
 		// error, not fatal: tls_spoof says only there why its decoy was not
 		// sent (no WinDivert driver, say). helperTap drops the rest.
 		LogLevel: map[bool]string{true: "warn", false: "error"}[d.verbose()], // see helperLog
@@ -1671,6 +2193,8 @@ func (d *Daemon) startSingBox(ctx context.Context) error {
 	d.mu.Lock()
 	d.sbStop = func() { cancel(); <-done }
 	d.mu.Unlock()
+	d.capGen.Add(1)
+	d.capUp.Store(true)
 	mode := "TUN on, IPv4 only"
 	if d.sbV6 {
 		mode = "TUN on, IPv4 and IPv6"
@@ -1726,8 +2250,12 @@ func (h helperTap) Handle(ctx context.Context, r slog.Record) error {
 		}
 		// Without -v sing-box prints errors only for tls_spoof's sake: one
 		// for every connection that fails is not worth a line (helperLog).
-		if helperError.MatchString(r.Message) && !h.d.verbose() {
-			return nil
+		// That there was one tells the health check to look (watch).
+		if helperError.MatchString(r.Message) {
+			h.d.sbErrs.Add(1)
+			if !h.d.verbose() {
+				return nil
+			}
 		}
 		h.d.sbPrinted(r.Message)
 	}
@@ -1883,7 +2411,11 @@ func briefReason(s string) string {
 }
 
 // holdDNS points the system resolver into the TUN (see sysdns) once sing-box
-// is up, and follows the default route to another interface.
+// is up, and follows the default route to another interface. It takes it again
+// where the setting was changed meanwhile, in System Settings or by a switch
+// to another network location: the questions then went to the router, past the
+// TUN, and status went on saying "active". (On Windows strict_route keeps
+// every other resolver shut.)
 func (d *Daemon) holdDNS() {
 	if d.dns == nil || time.Now().Before(d.dnsRetry) {
 		return
@@ -1892,9 +2424,15 @@ func (d *Daemon) holdDNS() {
 	d.mu.Lock()
 	same := iface == d.dnsIf
 	d.mu.Unlock()
-	if err != nil || same {
+	if err != nil {
 		return
 	}
+	// At most once a minute: where another program keeps setting its own, this
+	// must not become a race with it.
+	if same && (time.Since(d.dnsTaken) < dnsLookAgain || !d.dns.Moved()) {
+		return
+	}
+	d.dnsTaken = time.Now()
 	if err := d.dns.Take(iface); err != nil {
 		d.dnsRetry = time.Now().Add(30 * time.Second)
 		d.log.Warn("capture system resolver", "iface", iface, "err", err)
@@ -1903,8 +2441,15 @@ func (d *Daemon) holdDNS() {
 	d.mu.Lock()
 	d.dnsIf = iface
 	d.mu.Unlock()
+	if same {
+		return
+	}
 	d.note("dns", iface, "system resolver -> "+sysdns.Capture+", answered by DoH")
 }
+
+// dnsLookAgain is how long after taking the resolver a change of it is looked
+// for again. A variable for the tests.
+var dnsLookAgain = time.Minute
 
 func (d *Daemon) releaseDNS() {
 	if d.dns == nil {
@@ -1946,13 +2491,24 @@ func (d *Daemon) settleDNS() {
 var offlineRelease = time.Minute
 
 func (d *Daemon) stopSingBox() {
-	d.releaseDNS() // first: queries to 1.1.1.1 must not outlive the hijack
+	if runtime.GOOS == "windows" {
+		// Last: there it only empties the DNS cache, and what is asked while
+		// sing-box stops still gets the TUN's answer, which would stay in it.
+		defer d.releaseDNS()
+	} else {
+		d.releaseDNS() // first: queries to 1.1.1.1 must not outlive the hijack
+	}
 	d.mu.Lock()
 	stop := d.sbStop
 	d.sbStop = nil
 	d.mu.Unlock()
+	d.capGen.Add(1)
+	d.capUp.Store(false)
 	if stop != nil {
 		stop()
+		d.mu.Lock()
+		d.sbStopped = time.Now()
+		d.mu.Unlock()
 		d.note("capture", "sing-box", "TUN off")
 		// Stopping sing-box closed the flows its engines carried, and that close
 		// reads like a server's rejection. Nothing from before this counts.
@@ -2023,6 +2579,14 @@ func detailKind(detail string) string {
 // observer reports one only when it was an open name, so that trackOpen can
 // close it.
 func (d *Daemon) onEvent(ev observer.Event) {
+	if ev.Listed != "" {
+		// A listed name that another engine had to open. The connection is
+		// through; the entry gets another look (relook).
+		if ev.Outcome == observer.Fallback {
+			d.askRelook(ev)
+		}
+		return
+	}
 	if ev.Outcome == observer.Fallback && ev.Blocked {
 		d.noteFlow("repaired", ev, "via "+ev.Engine+", "+summarize(ev.Results))
 	}
@@ -2038,6 +2602,95 @@ func (d *Daemon) onEvent(ev observer.Event) {
 	case d.cands <- candidate{host: ev.SNI, ip: ap.Addr(), engine: ev.Engine}:
 	default:
 	}
+}
+
+// hedgeWins is how many times within judgeEvery another engine must have been
+// merely faster than a name's listed engine before its entry is re-tested. An
+// engine that failed needs one: its result is in the event. One that was only
+// slow is not there (the race ended first), and on a slow line that is every
+// engine now and then.
+const hedgeWins = 3
+
+// askRelook queues a look at the entry of a listed name whose engine did not
+// open a connection: another engine did (onEvent), or nothing did
+// (onUnopened). At most one a minute per name is queued.
+func (d *Daemon) askRelook(ev observer.Event) {
+	if ev.SNI == "" || ev.Listed == "" {
+		return
+	}
+	if _, failed := ev.Results[ev.Listed]; !failed && !d.sawHedgeWin(ev.SNI, time.Now()) {
+		return
+	}
+	if !d.firstThisMinute("relook|" + ev.SNI) {
+		return
+	}
+	if ev.Outcome == observer.Fallback {
+		d.logOnly("rescued", ev.SNI, "listed for "+ev.Listed+", opened via "+ev.Engine+", "+summarize(ev.Results))
+	}
+	var ip netip.Addr
+	if ap, err := netip.ParseAddrPort(ev.Dest); err == nil {
+		ip = ap.Addr()
+	}
+	cut := ev.Outcome == observer.Fallback && wasCut(ev.Results[ev.Listed]) && d.sawCut(ev.SNI+"|"+ev.Listed, time.Now())
+	select {
+	case d.cands <- candidate{host: ev.SNI, ip: ip, engine: ev.Engine, listed: ev.Listed, cut: cut}:
+	default:
+	}
+}
+
+// cutsWithin is how long one connection cut on a name's listed engine waits for
+// a second.
+const cutsWithin = time.Hour
+
+// sawCut counts one more connection that was cut on a name's listed engine and
+// opened by another, and reports whether that makes two within cutsWithin. The
+// probes of a second look can miss what real connections run into: where an
+// engine is cut only now and then, it passed look after look while connection
+// after connection failed on it.
+func (d *Daemon) sawCut(id string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w := d.cuts[id]
+	if w == nil || now.Sub(w.at) > cutsWithin {
+		if d.cuts == nil || len(d.cuts) >= maxJudged {
+			d.cuts = map[string]*judgment{}
+		}
+		w = &judgment{at: now}
+		d.cuts[id] = w
+	}
+	w.strikes++
+	return w.strikes >= 2
+}
+
+// wasCut reports whether an engine's result says that it did not get a site
+// past the block, rather than that nothing answered, which may be the line.
+func wasCut(r string) bool {
+	switch resultKind(r) {
+	case "reset", "closed", "injected", "decoy answered":
+		return true
+	}
+	return false
+}
+
+// sawHedgeWin counts one more connection to name that another engine opened
+// while the listed one was only slow, and reports whether that makes hedgeWins
+// of them within judgeEvery.
+func (d *Daemon) sawHedgeWin(name string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w := d.slowWins[name]
+	if w == nil || now.Sub(w.at) > judgeEvery {
+		if d.slowWins == nil || len(d.slowWins) >= maxJudged {
+			d.slowWins = map[string]*judgment{}
+		}
+		w = &judgment{at: now}
+		d.slowWins[name] = w
+	}
+	if w.strikes++; w.strikes < hedgeWins {
+		return false
+	}
+	delete(d.slowWins, name)
+	return true
 }
 
 // noteFlow puts a repaired connection in the journal (what a user asks about
@@ -2063,8 +2716,14 @@ func (d *Daemon) onUnopened(ev observer.Event) {
 		host = ev.Dest
 	}
 	// With no route nothing opens; that says nothing about the site (a
-	// cable pulled for half a minute listed claude.ai as unopenable).
-	if !d.sys.network().Online || !d.firstThisMinute("unopened|"+host) {
+	// cable pulled for half a minute listed an open site as unopenable).
+	if !d.sys.network().Online {
+		return
+	}
+	if r, tried := ev.Results["warp"]; tried {
+		d.warpDidNot(ev.SNI, r)
+	}
+	if !d.firstThisMinute("unopened|" + host) {
 		return
 	}
 	detail := ev.Dest + ", " + summarize(ev.Results)
@@ -2072,7 +2731,11 @@ func (d *Daemon) onUnopened(ev observer.Event) {
 		detail += ", engines skipped (no path opened it lately)"
 	}
 	d.logOnly("unopened", host, detail)
-	d.rememberUnopened(host, detail)
+	d.rememberUnopened(host, detail, ev.Time)
+	// A listed name nothing opened: its engine may have stopped working here
+	// with no other engine tried behind it, or all of them failed for this
+	// client. The re-test asks every engine.
+	d.askRelook(ev)
 }
 
 // Unopened is a site that no path could open, as the page shows it.
@@ -2097,11 +2760,12 @@ const (
 // there they buried the entries that are), and they used to be only in the
 // log, which the apps do not show: a user whose site did not open could not
 // tell whether AutoDPI had tried at all. In memory only, like the
-// journal; not while the health checks fail, when it is not the site.
-func (d *Daemon) rememberUnopened(host, detail string) {
+// journal; not while the health checks fail, when it is not the site, nor one
+// that began before the line was back: it takes 12 s to give up.
+func (d *Daemon) rememberUnopened(host, detail string, began time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.badAt.IsZero() && time.Since(d.badAt) < healthStale {
+	if !d.badAt.IsZero() && time.Since(d.badAt) < healthStale || began.Before(d.soundFrom) {
 		return
 	}
 	if d.unopened == nil {
@@ -2169,6 +2833,32 @@ func (d *Daemon) firstThisMinute(key string) bool {
 	return !recent
 }
 
+// resultKind puts an attempt's outcome, the observer's or a probe's, into one
+// word.
+func resultKind(r string) string {
+	switch {
+	case strings.HasPrefix(r, "ok"):
+		return "ok"
+	case strings.Contains(r, "reset"), strings.Contains(r, "forcibly closed"), strings.Contains(r, "aborted"):
+		return "reset"
+	case strings.Contains(r, "timeout") || strings.Contains(r, "deadline"):
+		return "timeout"
+	case strings.Contains(r, "unreachable"), strings.Contains(r, "network is down"), strings.Contains(r, "no route to host"):
+		return "unreachable" // this machine has no way there: not a server refusing
+	case strings.Contains(r, "refused"):
+		return "refused"
+	case strings.Contains(r, "EOF"):
+		return "closed"
+	case strings.Contains(r, "non-TLS"):
+		return "injected"
+	case strings.Contains(r, "decoy"):
+		return "decoy answered" // tlsspoof's decoy reached the server
+	case strings.Contains(r, "TLS alert"):
+		return "alert"
+	}
+	return "error"
+}
+
 // summarize shortens per-attempt results ("read tcp a->b: connection reset by
 // peer (63ms)") to "direct reset 63ms, tlsrec ok 101ms".
 func summarize(results map[string]string) string {
@@ -2182,23 +2872,7 @@ func summarize(results map[string]string) string {
 	parts := make([]string, 0, len(names))
 	for _, n := range names {
 		r := results[n]
-		kind := "error"
-		switch {
-		case strings.HasPrefix(r, "ok"):
-			kind = "ok"
-		case strings.Contains(r, "reset"), strings.Contains(r, "forcibly closed"), strings.Contains(r, "aborted"):
-			kind = "reset"
-		case strings.Contains(r, "timeout") || strings.Contains(r, "deadline"):
-			kind = "timeout"
-		case strings.Contains(r, "unreachable"), strings.Contains(r, "network is down"), strings.Contains(r, "no route to host"):
-			kind = "unreachable" // this machine has no way there: not a server refusing
-		case strings.Contains(r, "refused"):
-			kind = "refused"
-		case strings.Contains(r, "EOF"):
-			kind = "closed"
-		case strings.Contains(r, "non-TLS"):
-			kind = "injected"
-		}
+		kind := resultKind(r)
 		took := ""
 		if i := strings.LastIndex(r, "("); i >= 0 && strings.HasSuffix(r, ")") {
 			took = " " + r[i+1:len(r)-1]
@@ -2226,16 +2900,16 @@ const (
 	judgeEvery = 5 * time.Minute
 	// strikeTTL is how long one Suspect verdict waits for its second.
 	strikeTTL = time.Hour
-	// healthEvery is the time between health checks while the capture is up:
-	// each one is a DoH query plus three TLS handshakes, two of them through
-	// sing-box.
+	// healthEvery is the time between looks at the capture while it is up. A
+	// look that finds it in doubt asks the line: a DoH query and TLS
+	// handshakes, through the capture and around it (see watch).
 	healthEvery = 30 * time.Second
 	// verifyEvery is the time between checks of a capture that has not passed
 	// one yet.
 	verifyEvery = 5 * time.Second
 	verifyFast  = 3 // ... for this many failed checks in a row
-	// probeEvery is how often the active probe still runs while real traffic
-	// through the capture shows it works (see watch).
+	// probeEvery is how often the line is still asked while nothing puts the
+	// capture in doubt (see watch).
 	probeEvery = 5 * time.Minute
 	// healthStale is how long a failed health check keeps validation off: a
 	// little over one check period, since nothing re-checks sooner.
@@ -2334,6 +3008,10 @@ func (d *Daemon) judge(ctx context.Context, c candidate) {
 	if net.Key == "" || !net.Online {
 		return
 	}
+	if c.listed != "" {
+		d.relook(ctx, net.Key, c)
+		return
+	}
 	if _, listed := d.st.Match(net.Key, c.host); listed {
 		return
 	}
@@ -2351,12 +3029,44 @@ func (d *Daemon) judge(ctx context.Context, c candidate) {
 	if !d.judgeSlot(id, time.Now()) {
 		return
 	}
-	v := d.sys.check(ctx, net.Key, c.host, []netip.Addr{c.ip}, false)
+	v := d.sys.check(ctx, net.Key, c.host, []netip.Addr{c.ip}, "", false)
 	if ctx.Err() != nil {
 		return
 	}
 	d.logOnly("verdict", c.host, v.String())
 	d.apply(net.Key, c.host, id, v, nil)
+}
+
+// relook re-tests the entry of a listed name right after a connection its
+// engine did not open. It has judge's gate (a stable network, an entry at most
+// once in judgeEvery) and needs the capture up and verified: while it restarts
+// every engine inside sing-box refuses. A manual entry is left as it is. The
+// name that failed is probed, at its address: a DPI may treat the names under
+// one entry differently.
+func (d *Daemon) relook(ctx context.Context, key string, c candidate) {
+	dom, engine := d.listedEntry(c.host)
+	if dom == "" || engine != c.listed {
+		return // not listed any more, or the entry has moved since that connection
+	}
+	e, ok := d.st.Get(key, dom)
+	if !ok || e.Source == store.SourceManual || d.unstable() || d.retesting.Load() {
+		return
+	}
+	d.mu.Lock()
+	active := d.state == StateActive && d.sbStop != nil
+	d.mu.Unlock()
+	if !active || !d.judgeSlot(key+"|listed|"+dom, time.Now()) {
+		return
+	}
+	var ips []netip.Addr
+	if c.ip.IsValid() {
+		ips = []netip.Addr{c.ip}
+	}
+	first := ""
+	if c.cut && c.engine != "warp" { // the tunnel is never asked ahead of the others
+		first = c.engine
+	}
+	d.retestHost(ctx, key, e, c.host, ips, first)
 }
 
 // apply is where a verdict changes the list. For a host that is not listed
@@ -2372,8 +3082,18 @@ func (d *Daemon) judge(ctx context.Context, c candidate) {
 //	            anything else           -> kept, the Clean count resets
 func (d *Daemon) apply(key, host, id string, v verdict.Verdict, retest *store.Entry) {
 	if retest != nil {
+		kept := d.sawPassedOver(key+"|"+retest.Domain, v, time.Now())
 		d.applyRetest(key, *retest, v)
+		if kept {
+			d.keep(key, retest.Domain)
+		}
 		return
+	}
+	// Under id, the site: that is the domain the entry is listed by, and the one
+	// its re-tests ask keepsEngine about. Under the host a name like
+	// gateway.discord.gg was never found again.
+	if d.sawPassedOver(id, v, time.Now()) {
+		defer d.keep(key, strings.TrimPrefix(id, key+"|")) // once it is listed, below
 	}
 	switch v.Kind {
 	case verdict.Blocked:
@@ -2414,123 +3134,15 @@ func (d *Daemon) list(key, host, engine string) {
 }
 
 // check validates host on network key (the current one when it starts); a
-// network change meanwhile turns the verdict into Unknown.
-func (d *Daemon) check(ctx context.Context, key, host string, ips []netip.Addr, all bool) verdict.Verdict {
+// network change meanwhile turns the verdict into Unknown. first is the engine
+// to ask before the others, "" for the configured order.
+func (d *Daemon) check(ctx context.Context, key, host string, ips []netip.Addr, first string, all bool) verdict.Verdict {
 	v := *d.val
+	v.First = first
 	v.Same = func() bool { return d.sys.network().Key == key }
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	return v.Check(cctx, host, ips, all)
-}
-
-func (d *Daemon) retestLoop(ctx context.Context) {
-	timer := time.NewTimer(90 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-			d.retestAll(ctx)
-			timer.Reset(time.Duration(d.cfg.RetestHours) * time.Hour)
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (d *Daemon) retestAll(ctx context.Context) {
-	if !d.running() {
-		return
-	}
-	key := d.sys.network().Key
-	for _, e := range d.st.List(key) {
-		if e.Source == store.SourceManual {
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(d.retestGap):
-		}
-		if d.sys.network().Key != key {
-			return // another network now: its probes say nothing about this list
-		}
-		if !d.running() {
-			return // paused or released meanwhile: the engines may be down
-		}
-		d.retest(ctx, key, e)
-	}
-}
-
-func (d *Daemon) retest(ctx context.Context, key string, e store.Entry) {
-	// Probe the host that was seen blocked: a DPI that matches only that name
-	// would let the bare domain through and the entry would flap.
-	host := e.Host
-	if host == "" {
-		host = e.Domain
-	}
-	// Stop at the first engine that opens it: when the entry's own engine is the
-	// first that works nothing changes, otherwise the entry moves to that one.
-	// Trying every engine each round cost two extra handshakes per entry.
-	v := d.sys.check(ctx, key, host, nil, false)
-	if ctx.Err() != nil {
-		return
-	}
-	d.apply(key, host, "", v, &e)
-}
-
-// applyRetest acts on a re-test verdict. The entry is read again under the
-// store's lock, so a manual entry added or pinned while the probes ran is never
-// touched, and a clean count never outlives a round that was not clean.
-func (d *Daemon) applyRetest(key string, probed store.Entry, v verdict.Verdict) {
-	now := time.Now()
-	var note func()
-	_, _, err := d.st.Edit(key, probed.Domain, func(cur *store.Entry) bool {
-		if cur.Source == store.SourceManual {
-			return false
-		}
-		switch v.Kind {
-		case verdict.Clean:
-			if cur.OK+1 >= 2 {
-				note = func() { d.note("removed", probed.Domain, "real path works again") }
-				return true
-			}
-			cur.OK, cur.Checked = cur.OK+1, now
-		case verdict.Blocked, verdict.Suspect: // already listed: timeout-only still keeps the entry alive
-			engine := cur.Engine
-			if engine == "" {
-				engine = d.eng()[0].Name
-			}
-			// Its engine stopped working: move to the one Check picked. One that
-			// still opens the TLS 1.3 handshake moves only to an engine that opened
-			// TLS 1.2 as well (verdict.Check): when every engine looked TLS 1.3
-			// only this round (a TLS 1.2 probe timing out once), Check's pick is
-			// no better, and moving would only swap engines back and forth.
-			was := v.Engines[engine]
-			switched := !strings.HasPrefix(was, "ok") && v.Engine != engine &&
-				(!strings.HasPrefix(was, "tls1.3 only") || strings.HasPrefix(v.Engines[v.Engine], "ok"))
-			cur.OK, cur.Checked = 0, now
-			if cur.Engine == "" || switched {
-				cur.Engine = v.Engine
-			}
-			switch {
-			case switched && strings.HasPrefix(was, "tls1.3 only"):
-				note = func() { d.note("engine", probed.Domain, engine+" opens it only with TLS 1.3, now "+v.Engine) }
-			case switched:
-				note = func() { d.note("engine", probed.Domain, engine+" no longer opens it, now "+v.Engine) }
-			default:
-				note = func() { d.logOnly("confirmed", probed.Domain, "engine "+engine) }
-			}
-		default:
-			cur.OK, cur.Checked = 0, now
-		}
-		return false
-	})
-	if err != nil {
-		d.log.Error("retest update", "domain", probed.Domain, "err", err)
-	}
-	if note != nil {
-		note()
-	}
 }
 
 var errNoNetwork = errors.New("no network identified yet")

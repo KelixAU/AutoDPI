@@ -96,12 +96,12 @@ func ifName(index uint32) string {
 	return ""
 }
 
-// DefaultRoute returns the interface and gateway of the best IPv4 default
+// defaultRoute returns the interface and gateway of the best IPv4 default
 // route on a physical interface (Ethernet, Wi-Fi, WWAN, PPP). On Windows our
 // TUN and full-tunnel VPNs install 0.0.0.0/0 routes of their own on virtual
 // adapters (unlike macOS, where they add 0/1+128/1), so those are skipped to
 // keep the macOS meaning: the real uplink underneath every tunnel.
-func DefaultRoute() (iface, gateway string, err error) {
+func defaultRoute() (iface, gateway string, err error) {
 	rs, err := routes4()
 	if err != nil {
 		return "", "", err

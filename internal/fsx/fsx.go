@@ -58,19 +58,6 @@ func Rename(from, to string) error {
 	return err
 }
 
-// SyncFile forces a file that was written some other way to disk.
-func SyncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	err = f.Sync()
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
 // SyncDir forces a directory's entries (the renames in it) to disk. Best
 // effort, and nothing on Windows, which has no such call for a directory.
 func SyncDir(dir string) {

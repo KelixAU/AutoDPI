@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// While real flows keep going through the capture, the active probe (DoH plus
-// TLS handshakes) runs only every probeEvery; without traffic it runs every
-// health check, and a failing probe still counts.
+// While real flows keep going through the capture, the active probe (TLS
+// handshakes) runs only every probeEvery; where flows stop and nothing says
+// why, it runs every health check, and a failing probe still counts.
 func TestTrafficReplacesActiveProbes(t *testing.T) {
 	d, f := rig(t, Options{})
 	var flows atomic.Int64
@@ -58,4 +58,46 @@ func TestTrafficReplacesActiveProbes(t *testing.T) {
 	if d.badChecks != 1 {
 		t.Fatalf("badChecks=%d after an idle failing probe, want 1", d.badChecks)
 	}
+}
+
+// With nobody at the computer the line is asked no more often than while it
+// is used. A capture that does not answer, an error from sing-box, one flow
+// that was not carried, or a line that was slow: each brings the check back at
+// once, and a failure counts as it does in use.
+func TestAnIdleCaptureIsNotProbed(t *testing.T) {
+	d, f := rig(t, Options{})
+	var flows, arrived, probes atomic.Int64
+	d.sys.flows, d.sys.arrived = flows.Load, arrived.Load
+	d.sys.healthy = func(context.Context) error { probes.Add(1); return nil }
+	pass(t, d)
+	pass(t, d)
+	if !d.verified {
+		t.Fatal("capture not verified")
+	}
+	look := func(what string, want int64) {
+		t.Helper()
+		was := probes.Load()
+		pass(t, d)
+		if n := probes.Load() - was; n != want {
+			t.Errorf("%s: %d probes, want %d", what, n, want)
+		}
+	}
+	for range 5 {
+		look("idle", 0)
+	}
+	d.sbErrs.Add(1)
+	look("sing-box printed an error", 1)
+	look("idle again", 0)
+	arrived.Add(1)
+	look("a flow that was not carried", 1)
+	look("idle again", 0)
+
+	f.set(func(f *fakeSys) { f.capErr = errors.New("no answer") })
+	look("a capture that does not answer", 1)
+	if d.badChecks != 1 {
+		t.Fatalf("badChecks=%d, want 1", d.badChecks)
+	}
+	f.set(func(f *fakeSys) { f.capErr = nil })
+	look("after a failed check", 1)
+	look("a line that was slow", 1)
 }

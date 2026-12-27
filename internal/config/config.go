@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Shuushi0/AutoDPI/internal/domain"
 	"github.com/Shuushi0/AutoDPI/internal/i18n"
@@ -24,13 +25,8 @@ type Config struct {
 	// the measured network, and it works on sing-box's own interface-bound
 	// sockets, so the TUN cannot flatten it the way it flattens packet tricks.
 	Engines []string `json:"engines"`
-	// CiadpiArgs is the desync strategy (everything after the listen options).
-	CiadpiArgs string `json:"ciadpi_args"`
-	MaxConn    int    `json:"max_conn"`
 	// HedgeMS starts the next engine alongside a slow real-path attempt.
 	HedgeMS int `json:"hedge_ms"`
-	// FirstByteMS bounds how long one attempt may wait for the server.
-	FirstByteMS int `json:"first_byte_ms"`
 	// BlockQUIC refuses QUIC (UDP/443) to listed domains so they use TCP,
 	// where the engines apply. Other destinations keep QUIC.
 	BlockQUIC bool `json:"block_quic"`
@@ -49,8 +45,6 @@ type Config struct {
 	// not get along with being relayed (a bank, a school portal, a game's
 	// own checks), where the only way out used to be pausing everything.
 	DirectDomains []string `json:"direct_domains"`
-	// IPv4Only suppresses AAAA answers so every flow is captured by the v4 TUN.
-	IPv4Only bool `json:"ipv4_only"`
 	// RetestHours is how often listed domains are re-checked for lifted blocks.
 	RetestHours int `json:"retest_hours"`
 	// DNSTakeover points the active network service's resolver at 1.1.1.1
@@ -66,8 +60,21 @@ type Config struct {
 	// sing-box (it races them) and by the daemon's own lookups (it fails over).
 	// Two addresses of one service by default, so a stall at one is harmless.
 	DoHServers []string `json:"doh_servers"`
-	// WarpProfile is the path of a wgcf profile; setting it enables the warp tier.
-	WarpProfile string `json:"warp_profile"`
+	// WarpProxyPort is the loopback port of an installed Cloudflare WARP client
+	// in its local proxy mode: the warp engine is that SOCKS5 proxy, and
+	// without it there is no warp engine. The service writes it when it finds
+	// WARP, and the apps' "use WARP" switch does; 0 is off.
+	WarpProxyPort int `json:"warp_proxy_port,omitempty"`
+	// WarpRestoreMode is the mode WARP was in before it was put in proxy mode,
+	// so that switching off puts it back; empty when it was in proxy mode
+	// already.
+	WarpRestoreMode string `json:"warp_restore_mode,omitempty"`
+	// WarpKeep: the proxy was connected before AutoDPI used it, so something
+	// else may use it too. The service does not start and stop it.
+	WarpKeep bool `json:"warp_keep,omitempty"`
+	// WarpOff: the user switched WARP off. The service does not add it by
+	// itself again.
+	WarpOff bool `json:"warp_off,omitempty"`
 	// UpdateCheckHours is how often GitHub is asked for a newer release (0:
 	// only when the user asks). A newer one is announced, and installed when
 	// the user asks for it (the Update button, `autodpi update install`);
@@ -85,19 +92,23 @@ type Config struct {
 	Warnings []string `json:"-"`
 }
 
-// DefaultCiadpiArgs is the chain that opened discord.com, gateway.discord.gg
-// and roblox.com on the measured network (oob, then disorder, then split).
-const DefaultCiadpiArgs = "-r 1+s --oob 1 -A torst,ssl_err -r 1+s --disorder 1 -A torst,ssl_err -r 1+s --split 1+s"
+// CiadpiArgs is ciadpi's desync strategy (everything after the listen
+// options): the chain that opened discord.com, gateway.discord.gg and
+// roblox.com on the measured network (oob, then disorder, then split).
+const CiadpiArgs = "-r 1+s --oob 1 -A torst,ssl_err -r 1+s --disorder 1 -A torst,ssl_err -r 1+s --split 1+s"
+
+// MaxConn is how many connections ciadpi serves at once (its -c).
+const MaxConn = 8192
+
+// FirstByte bounds how long one attempt may wait for the server. Long: a
+// slow line is not a block (see observer.ConnectTimeout).
+const FirstByte = 15 * time.Second
 
 func Default() Config {
 	return Config{
 		Engines:     []string{"tlsrec", "ciadpi", "tlsspoof"},
-		CiadpiArgs:  DefaultCiadpiArgs,
-		MaxConn:     8192,
 		HedgeMS:     1200,
-		FirstByteMS: 15000, // see observer.ConnectTimeout: a slow line is not a block
 		BlockQUIC:   true,
-		IPv4Only:    true,
 		RetestHours: 3,
 		SpoofSNI:    "www.google.com",
 		DNSTakeover: true,
@@ -149,17 +160,13 @@ func parse(b []byte, name string) (Config, error) {
 	var keys map[string]json.RawMessage
 	if json.Unmarshal(b, &keys) == nil {
 		if _, ok := keys["clean_days"]; ok {
-			c.Warnings = append(c.Warnings, "clean_days is ignored: names that open directly are remembered in memory only now, with no expiry setting")
+			c.Warnings = append(c.Warnings, i18n.T("clean_days yok sayıldı: doğrudan açılan adlar artık yalnızca bellekte tutuluyor, süresi ayarlanmıyor", "clean_days is ignored: names that open directly are remembered in memory only now, with no expiry setting"))
 		}
 	}
 	return c, c.Validate()
 }
 
 var knownEngines = map[string]bool{"ciadpi": true, "tlsrec": true, "tlsfrag": true, "tlsspoof": true, "warp": true}
-
-// MaxConnLimit is the largest max_conn that works: ciadpi exits at -c 32768
-// and above, and the process fd limit is far lower anyway.
-const MaxConnLimit = 16384
 
 // MaxUpdateCheckHours is the longest update_check_hours: a month.
 const MaxUpdateCheckHours = 24 * 30
@@ -177,23 +184,23 @@ func (c Config) Validate() error {
 			return fmt.Errorf(i18n.T("config: %q motoru iki kez yazılmış", "config: engine %q listed twice"), e)
 		}
 		seen[e] = true
-		if e == "warp" && c.WarpProfile == "" {
-			return errors.New(i18n.T("config: warp motoru warp_profile ister", "config: engine warp needs warp_profile"))
+		if e == "warp" && c.WarpProxyPort == 0 {
+			return errors.New(i18n.T("config: warp motoru warp_proxy_port ister (WARP uygulamasının proxy'si)", "config: engine warp needs warp_proxy_port (the WARP client's proxy)"))
 		}
 	}
-	if c.MaxConn < 16 || c.HedgeMS < 50 || c.FirstByteMS < 500 || c.RetestHours < 1 {
-		return errors.New(i18n.T("config: değer aralık dışında (max_conn en az 16, hedge_ms en az 50, first_byte_ms en az 500, retest_hours en az 1)",
-			"config: value out of range (max_conn at least 16, hedge_ms at least 50, first_byte_ms at least 500, retest_hours at least 1)"))
+	if c.WarpProxyPort < 0 || c.WarpProxyPort > 65535 {
+		return errors.New(i18n.T("config: warp_proxy_port 0 ile 65535 arasında olmalı", "config: warp_proxy_port must be between 0 and 65535"))
+	}
+	if c.HedgeMS < 50 || c.RetestHours < 1 {
+		return errors.New(i18n.T("config: değer aralık dışında (hedge_ms en az 50, retest_hours en az 1)",
+			"config: value out of range (hedge_ms at least 50, retest_hours at least 1)"))
 	}
 	// Upper bounds keep the time.Duration products from overflowing: a huge
 	// retest_hours wrapped negative and made the re-test timer fire at once,
 	// re-testing the whole list back to back.
-	if c.HedgeMS > 60_000 || c.FirstByteMS > 60_000 || c.RetestHours > 24*365 {
-		return errors.New(i18n.T("config: değer aralık dışında (hedge_ms ve first_byte_ms en çok 60000, retest_hours en çok 8760)",
-			"config: value out of range (hedge_ms and first_byte_ms at most 60000, retest_hours at most 8760)"))
-	}
-	if c.MaxConn > MaxConnLimit {
-		return fmt.Errorf(i18n.T("config: max_conn en çok %d (gömülü ciadpi -c 32768 ve üstünü reddeder)", "config: max_conn at most %d (the bundled ciadpi refuses -c 32768 and above)"), MaxConnLimit)
+	if c.HedgeMS > 60_000 || c.RetestHours > 24*365 {
+		return errors.New(i18n.T("config: değer aralık dışında (hedge_ms en çok 60000, retest_hours en çok 8760)",
+			"config: value out of range (hedge_ms at most 60000, retest_hours at most 8760)"))
 	}
 	if c.UpdateCheckHours < 0 || c.UpdateCheckHours > MaxUpdateCheckHours {
 		return fmt.Errorf(i18n.T("config: update_check_hours 0 ile %d arasında olmalı (0: yalnızca istenince)", "config: update_check_hours must be 0 to %d (0: only when asked)"), MaxUpdateCheckHours)
@@ -231,8 +238,30 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// CiadpiFields splits the strategy into arguments.
-func (c Config) CiadpiFields() []string { return strings.Fields(c.CiadpiArgs) }
+// WarpProxy reports whether the warp engine is an installed WARP client's
+// local proxy.
+func (c Config) WarpProxy() bool {
+	return c.WarpProxyPort > 0 && slices.Contains(c.Engines, "warp")
+}
+
+// TunnelLast is the ladder with the tunnel engine at its end. The tunnel
+// carries what no other engine opens; ahead of them it would carry everything
+// on the list for good, since the first engine that opens a site keeps it.
+func TunnelLast(engines []string) []string {
+	out := make([]string, 0, len(engines))
+	tunnel := false
+	for _, e := range engines {
+		if e == "warp" {
+			tunnel = true
+			continue
+		}
+		out = append(out, e)
+	}
+	if tunnel {
+		out = append(out, "warp")
+	}
+	return out
+}
 
 // NormalizeSuffix writes a local_domains entry the way it is matched: lower
 // case, without surrounding spaces or a leading dot.
@@ -254,8 +283,17 @@ func (c *Config) repair() {
 		c.SpoofSNI = sni
 	}
 	if c.SpoofSNI != "" && !ValidSNI(c.SpoofSNI) {
-		warn("spoof_sni %q is not a host name; using %s", c.SpoofSNI, Default().SpoofSNI)
+		warn(i18n.T("spoof_sni %q bir alan adı değil; %s kullanılıyor", "spoof_sni %q is not a host name; using %s"), c.SpoofSNI, Default().SpoofSNI)
 		c.SpoofSNI = Default().SpoofSNI
+	}
+	// warp with no WARP client's proxy to run on (until 0.2.4 a WireGuard
+	// profile in warp_profile could be one): left out.
+	if c.WarpProxyPort == 0 && slices.Contains(c.Engines, "warp") {
+		warn("%s", i18n.T("warp motoru WARP uygulamasının proxy'sini gerektirir; atlandı", "engine warp needs the WARP app's proxy; left out"))
+		c.Engines = slices.DeleteFunc(slices.Clone(c.Engines), func(e string) bool { return e == "warp" })
+		if len(c.Engines) == 0 {
+			c.Engines = Default().Engines
+		}
 	}
 	// doh_servers: an address that can be no server's is left out (with
 	// none left, the defaults apply).
@@ -263,7 +301,7 @@ func (c *Config) repair() {
 	for _, h := range c.DoHServers {
 		if a, err := netip.ParseAddr(h); err == nil && a.Zone() == "" {
 			if a = a.Unmap(); a.IsUnspecified() || a.IsMulticast() {
-				warn("doh_servers entry %q cannot be a server's address; left out", h)
+				warn(i18n.T("doh_servers içindeki %q bir sunucu adresi olamaz; atlandı", "doh_servers entry %q cannot be a server's address; left out"), h)
 				continue
 			}
 		}
@@ -276,7 +314,7 @@ func (c *Config) repair() {
 	// only said so; the settings page refuses to add a new one.
 	for _, d := range c.LocalDomains {
 		if CheckLocalDomain(d) != nil && validSuffix(d) {
-			warn("local_domains entry %q is a public suffix: every name under it is asked of the network's own DNS", d)
+			warn(i18n.T("local_domains içindeki %q genel bir uzantı: altındaki her ad ağın kendi DNS'ine soruluyor", "local_domains entry %q is a public suffix: every name under it is asked of the network's own DNS"), d)
 		}
 	}
 }

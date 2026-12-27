@@ -66,7 +66,7 @@ func TestCaptureSettingsArePinned(t *testing.T) {
 		return nil
 	}
 
-	m := build(Options{Tun: true, IPv4Only: true, IPv6: true, BlockQUIC: true, StrictRoute: true,
+	m := build(Options{Tun: true, IPv6: true, BlockQUIC: true, StrictRoute: true,
 		LocalDNS: "192.168.1.1", LocalSuffixes: []string{"lan"}})
 	in := tun(m)
 	want("tun stack", in["stack"], "mixed")
@@ -90,17 +90,13 @@ func TestCaptureSettingsArePinned(t *testing.T) {
 		ss := s.(map[string]any)
 		servers[ss["tag"].(string)] = ss
 	}
-	want("resolver doh", servers["doh"], map[string]any{"type": "https", "tag": "doh", "server": "1.1.1.1"})
-	want("resolver doh2", servers["doh2"], map[string]any{"type": "https", "tag": "doh2", "server": "1.0.0.1"})
+	want("resolver doh", servers["doh"], map[string]any{"type": "https", "tag": "doh", "server": "1.1.1.1", "tcp_keep_alive": "60s"})
+	want("resolver doh2", servers["doh2"], map[string]any{"type": "https", "tag": "doh2", "server": "1.0.0.1", "tcp_keep_alive": "60s"})
 	want("resolver local", servers["local"], map[string]any{"type": "udp", "tag": "local", "server": "192.168.1.1"})
 
 	// The rules everything rests on, and their order: our own processes and
 	// private addresses leave untouched BEFORE anything is handed to an
 	// engine or the observer.
-	procs := []any{"ciadpi", "autodpi"}
-	if runtime.GOOS == "windows" {
-		procs = []any{"ciadpi.exe", "autodpi.exe"}
-	}
 	rules := get(m, "route", "rules").([]any)
 	index := func(match func(map[string]any) bool) int {
 		for i, r := range rules {
@@ -113,19 +109,37 @@ func TestCaptureSettingsArePinned(t *testing.T) {
 	sniff := index(func(r map[string]any) bool { return r["action"] == "sniff" })
 	hijack := index(func(r map[string]any) bool { return r["action"] == "hijack-dns" })
 	self := index(func(r map[string]any) bool { return r["process_name"] != nil })
+	if runtime.GOOS == "windows" {
+		want("own processes rule", rules[self], map[string]any{"process_name": []any{"ciadpi.exe", "autodpi.exe"}, "outbound": "direct"})
+	} else {
+		// One such rule, wherever it stands and whatever it names, and sing-box
+		// copies the socket table for every connection (selfProcs).
+		if self >= 0 {
+			t.Errorf("a rule names a process: %v", rules[self])
+		}
+		self = hijack + 1
+	}
 	private := index(func(r map[string]any) bool {
 		return r["ip_is_private"] == true && r["outbound"] == "direct" && r["inbound"] == nil
 	})
-	observer := index(func(r map[string]any) bool { return r["outbound"] == "observer" })
-	if sniff < 0 || hijack < 0 || self < 0 || private < 0 || observer < 0 {
-		t.Fatalf("a rule is missing: sniff %d, hijack-dns %d, own processes %d, private %d, observer %d", sniff, hijack, self, private, observer)
+	// TLS to a listed site goes to the observer ahead of the list rules, which
+	// keep what is not TLS; everything else on the port goes to it last.
+	listedTLS := index(func(r map[string]any) bool { return r["outbound"] == "observer" && r["rule_set"] != nil })
+	firstList := index(func(r map[string]any) bool {
+		return r["rule_set"] != nil && r["outbound"] != "observer" && r["action"] != "reject"
+	})
+	observer := index(func(r map[string]any) bool { return r["outbound"] == "observer" && r["rule_set"] == nil })
+	if sniff < 0 || hijack < 0 || self < 0 || private < 0 || listedTLS < 0 || firstList < 0 || observer < 0 {
+		t.Fatalf("a rule is missing: sniff %d, hijack-dns %d, own processes %d, private %d, listed TLS %d, list %d, observer %d", sniff, hijack, self, private, listedTLS, firstList, observer)
 	}
-	if !(sniff < hijack && hijack < self && self < private && private < observer) || observer != len(rules)-1 {
-		t.Errorf("rule order changed: sniff %d, hijack-dns %d, own processes %d, private %d, observer %d of %d", sniff, hijack, self, private, observer, len(rules))
+	if !(sniff < hijack && hijack < self && self < private && private < listedTLS && listedTLS < firstList && firstList < observer) || observer != len(rules)-1 {
+		t.Errorf("rule order changed: sniff %d, hijack-dns %d, own processes %d, private %d, listed TLS %d, list %d, observer %d of %d", sniff, hijack, self, private, listedTLS, firstList, observer, len(rules))
 	}
+	want("listed TLS rule", rules[listedTLS], map[string]any{
+		"rule_set": []any{"blocked-tlsrec", "blocked-ciadpi", "blocked-tlsspoof"},
+		"port":     []any{float64(443)}, "network": []any{"tcp"}, "protocol": []any{"tls"}, "outbound": "observer"})
 	want("sniff rule", rules[sniff], map[string]any{"inbound": []any{"tun-in"}, "action": "sniff"})
 	want("hijack-dns rule", rules[hijack], map[string]any{"port": []any{float64(53)}, "action": "hijack-dns"})
-	want("own processes rule", rules[self], map[string]any{"process_name": procs, "outbound": "direct"})
 	want("observer rule", rules[observer], map[string]any{"port": []any{float64(443)}, "network": []any{"tcp"}, "outbound": "observer"})
 	quic := rule(m, func(r map[string]any) bool { return r["action"] == "reject" && r["network"] != nil })
 	want("QUIC block", quic, map[string]any{
@@ -145,7 +159,6 @@ func TestCaptureSettingsArePinned(t *testing.T) {
 	want("tun address without IPv6", in["address"], []any{TunIP + "/30"})
 	want("tun strict_route off", in["strict_route"], false)
 	want("tun stack (again)", in["stack"], "mixed")
-	want("dns strategy without ipv4_only", get(m, "dns", "strategy"), nil)
 	if rule(m, func(r map[string]any) bool { return r["action"] == "reject" && r["network"] != nil }) != nil {
 		t.Error("QUIC is blocked without block_quic")
 	}

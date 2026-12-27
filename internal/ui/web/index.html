@@ -51,6 +51,9 @@
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.5 4 5.8v5.6c0 4.9 3.3 8.6 8 10.1 4.7-1.5 8-5.2 8-10.1V5.8L12 2.5Z"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eye-slash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12ZM4 3.5l16 17"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2.6l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.4l-5.8 3.1 1.1-6.5L2.6 9.4l6.5-.9L12 2.6Z"/></symbol>
   <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.4 8 3.4 4.5 7 4.5c2.1 0 3.6 1.1 5 2.9 1.4-1.8 2.9-2.9 5-2.9 3.6 0 5.6 3.5 4.3 6.8-1.8 4.6-9.3 9.2-9.3 9.2Z"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M15.5 8.5V6.7a2.2 2.2 0 0 0-2.2-2.2H6.7a2.2 2.2 0 0 0-2.2 2.2v6.6a2.2 2.2 0 0 0 2.2 2.2h1.8" fill="none" stroke="currentColor" stroke-width="1.9"/></symbol>
   <symbol id="i-coin" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="4.3" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
@@ -194,9 +197,10 @@
   <article class="card s12">
     <div class="toolbar">
       <div class="search grow"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="lsearch" type="search" placeholder="[[Listede ara…|Search the list…]]" autocomplete="off" spellcheck="false" aria-label="[[Listede ara|Search the list]]"></div>
+      <button type="button" class="btn icon" data-hide hidden><svg aria-hidden="true"><use href="#i-eye"/></svg></button>
       <div id="lscope" class="seg" role="group" aria-label="[[Kapsam|Scope]]">
-        <button type="button" data-scope="current" class="on">[[Bu ağ|This network]]</button>
-        <button type="button" data-scope="all">[[Tüm ağlar|All networks]]</button>
+        <button type="button" data-scope="current" class="on" aria-pressed="true">[[Bu ağ|This network]]</button>
+        <button type="button" data-scope="all" aria-pressed="false">[[Tüm ağlar|All networks]]</button>
       </div>
       <select id="lsource" aria-label="[[Kaynak|Source]]">
         <option value="">[[tüm kaynaklar|all sources]]</option>
@@ -227,10 +231,10 @@
   <form id="cfgform" class="s12 cfg">
     <div class="stack">
       <article class="card">
-        <div class="card-h"><span class="ico purple"><svg><use href="#k-gear"/></svg></span><h3><label for="engineadd">[[Motor sırası|Engine order]]</label></h3></div>
+        <div class="card-h"><span class="ico purple"><svg><use href="#k-gear"/></svg></span><h3>[[Motor sırası|Engine order]]</h3></div>
         <p class="fhelp lead-help">[[Engelli bir site için motorlar yukarıdan aşağı denenir.|For a blocked site the engines are tried top to bottom.]]</p>
         <ol id="engines" class="engines"></ol>
-        <div class="addbar engadd"><select id="engineadd" class="grow" aria-label="[[Eklenecek motor|Engine to add]]"></select><button id="engineaddbtn" type="button" class="btn"><svg aria-hidden="true"><use href="#i-plus"/></svg>[[Motor ekle|Add engine]]</button></div>
+        <p id="warpnote" class="fhelp" hidden></p>
       </article>
       <article class="card">
         <div class="card-h"><span class="ico blue"><svg><use href="#k-update"/></svg></span><h3>[[Güncellemeler|Updates]]</h3></div>
@@ -302,8 +306,10 @@
         <label class="swrow"><span class="t"><b>[[DNS devralma|DNS takeover]]</b><small>[[Yakalama açıkken sistemin DNS'i 1.1.1.1'e yönlenir.|While the capture is up the system resolver points at 1.1.1.1.]] <code>dns_takeover</code></small></span><input id="dns_takeover" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
         <label class="swrow"><span class="t"><b>[[QUIC engelle|Block QUIC]]</b><small>[[Listedeki sitelere QUIC (UDP/443) reddedilir; uygulamalar motorların çalıştığı TCP'ye düşer.|QUIC (UDP/443) to listed sites is refused, so their apps fall back to TCP, where the engines work.]] <code>block_quic</code></small></span><input id="block_quic" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
         <label class="swrow"><span class="t"><b>[[Sessiz engelde tüm motorlar|All engines on silent blocks]]</b><small>[[Yanıtsız kalan bağlantıda yalnız ilk motor değil, sıradaki motorlar da denenir. Paketleri sessizce düşüren ağlar için; yavaş bağlantılarda trafiği artırır.|A flow that only times out tries every engine, not just the first. For networks that drop packets silently; adds traffic on slow links.]] <code>escalate_on_silence</code></small></span><input id="escalate_on_silence" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
-        <label class="swrow menubar" hidden><span class="t"><b>[[Renkli menü çubuğu simgesi|Colored menu bar icon]]</b><small>[[Kapalıyken simge macOS'un kendi simgeleri gibi tek renktir. Hemen uygulanır; Kaydet'e basmak ve parola gerekmez.|Off, the icon is plain like macOS's own icons. Applies at once; no Save and no password.]]</small></span><input id="menubar_color" data-name="color" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
-        <label class="swrow menubar" hidden><span class="t"><b>[[Durumu menü çubuğunda yaz|Show the state in the menu bar]]</b><small>[[Simgenin yanında "Aktif", "Duraklatıldı" gibi yazar. Hemen uygulanır; Kaydet'e basmak ve parola gerekmez.|Writes "Active", "Paused" and so on beside the icon. Applies at once; no Save and no password.]]</small></span><input id="menubar_text" data-name="text" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
+        <label class="swrow look" hidden><span class="t"><b>[[Renkli menü çubuğu simgesi|Colored menu bar icon]]</b><small>[[Kapalıyken simge macOS'un kendi simgeleri gibi tek renktir. Hemen uygulanır; Kaydet'e basmak ve parola gerekmez.|Off, the icon is plain like macOS's own icons. Applies at once; no Save and no password.]]</small></span><input data-name="color" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
+        <label class="swrow look" hidden><span class="t"><b>[[Durumu menü çubuğunda yaz|Show the state in the menu bar]]</b><small>[[Simgenin yanında "Aktif", "Duraklatıldı" gibi yazar. Hemen uygulanır; Kaydet'e basmak ve parola gerekmez.|Writes "Active", "Paused" and so on beside the icon. Applies at once; no Save and no password.]]</small></span><input data-name="text" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
+        <label class="swrow look" hidden><span class="t"><b>[[Saydam pencere|See-through window]]</b><small>[[Simgeye tıklayınca açılan pencerenin arkası buzlu cam gibi görünür. Kapalıyken arka plan düz renktir. Hemen uygulanır; Kaydet'e basmak ve izin gerekmez.|The window that opens from the icon looks like frosted glass. Off, its background is plain. Applies at once; no Save and no permission.]]</small></span><input data-name="glass" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
+        <label class="swrow look" hidden><span class="t"><b>[[Site adlarını gizle|Hide site names]]</b><small>[[Olaylarda ve listede site adlarının yerine noktalar görünür; bir satıra tıklayınca onun adı açılır. Yalnızca ekranı etkiler, kayıtlar değişmez. Hemen uygulanır; Kaydet'e basmak gerekmez.|Dots stand for the site names in the events and the list; a click on a row shows its name. Only what is on the screen changes, not what is recorded. Applies at once; no Save needed.]]</small></span><input data-name="hide" type="checkbox" class="sw-in"><span class="track" aria-hidden="true"></span></label>
       </article>
     </div>
     <div id="savebar" class="savebar">
@@ -317,7 +323,7 @@
 
 <!-- maintenance -->
 <section class="view" data-view="maint" aria-labelledby="h-maint" hidden>
-  <div class="vh"><h2 id="h-maint">[[Bakım|Maintenance]]</h2><span class="muted">[[İşlerin çoğunu servis yapar; Windows'ta bazıları yönetici izni sorar.|The service does most of this; on Windows some items ask for administrator permission.]]</span></div>
+  <div class="vh"><h2 id="h-maint">[[Bakım|Maintenance]]</h2><span class="muted">[[İşlerin çoğunu servis yapar; bazıları yönetici izni sorar.|The service does most of this; some items ask for administrator permission.]]</span></div>
   <article class="card s6">
     <div class="card-h"><span class="ico teal"><svg><use href="#k-waves"/></svg></span><h3>[[Ağ ve liste|Network and list]]</h3></div>
     <ul id="maint-net" class="mlist"></ul>
@@ -342,7 +348,7 @@
 <section class="view" data-view="log" aria-labelledby="h-log" hidden>
   <div class="vh"><h2 id="h-log">[[Günlük|Log]]</h2><span id="g-count" class="muted"></span><span class="end"><button id="logclear" type="button" class="btn sm danger" title="[[Servis günlüğü, çökme günlüğü ve bu olay kaydı silinir|Deletes the service log, the crash log and this event journal]]"><svg aria-hidden="true"><use href="#i-trash"/></svg>[[Günlükleri temizle|Clear logs]]</button></span></div>
   <article class="card s12">
-    <div class="toolbar"><div class="search grow"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="gsearch" type="search" placeholder="[[Günlükte ara…|Search the log…]]" autocomplete="off" spellcheck="false" aria-label="[[Günlükte ara|Search the log]]"></div></div>
+    <div class="toolbar"><div class="search grow"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="gsearch" type="search" placeholder="[[Günlükte ara…|Search the log…]]" autocomplete="off" spellcheck="false" aria-label="[[Günlükte ara|Search the log]]"></div><button type="button" class="btn icon" data-hide hidden><svg aria-hidden="true"><use href="#i-eye"/></svg></button></div>
     <div id="gkinds" class="kinds" role="group" aria-label="[[Olay türü|Event kind]]"></div>
     <div id="log" class="loglist"></div>
   </article>
@@ -351,6 +357,11 @@
 <!-- coffee -->
 <section class="view" data-view="coffee" aria-labelledby="h-coffee" hidden>
   <div class="vh"><h2 id="h-coffee">[[Kahve ısmarla|Buy me a coffee]]</h2></div>
+  <article class="card s12">
+    <div class="card-h"><span class="ico orange"><svg><use href="#i-star"/></svg></span><h3>[[Beğendiniz mi?|Do you like it?]]</h3></div>
+    <p class="coffee-lead">[[AutoDPI'ı GitHub'da yıldızlayın; daha çok kişinin bulmasına yardımcı olur. Ücretsizdir, GitHub hesabı gerekir. Açılan sayfada sağ üstteki Star düğmesine basın.|Star AutoDPI on GitHub; it helps more people find it. It is free and needs a GitHub account. Press the Star button at the top right of the page that opens.]]</p>
+    <a class="btn primary" href="{{REPO}}" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#i-star"/></svg>[[GitHub'da yıldızla|Star on GitHub]]</a>
+  </article>
   <article class="card s6">
     <div class="card-h"><span class="ico red"><svg><use href="#i-heart"/></svg></span><h3>GitHub Sponsors</h3></div>
     <p class="coffee-lead">[[AutoDPI ücretsiz ve öyle kalacak. İşinize yaradıysa ve sürmesine katkı vermek isterseniz bir kahve ısmarlayabilirsiniz.|AutoDPI is free and stays free. If it is useful to you and you want to help keep it going, you can buy me a coffee.]]</p>
@@ -359,7 +370,7 @@
   <article class="card s6">
     <div class="card-h"><span class="ico orange"><svg><use href="#i-coin"/></svg></span><h3>[[Kripto|Crypto]]</h3></div>
     <ul class="mlist">
-      <li data-addr="{{BTC}}"><span class="qrbox">{{BTC_QR}}</span><div class="t"><b>Bitcoin (BTC)</b><small>[[Bitcoin ağı|Bitcoin network]]</small><code class="addr">{{BTC}}</code></div><button type="button" class="btn sm" data-copy aria-label="[[Bitcoin adresini kopyala|Copy the Bitcoin address]]"><svg aria-hidden="true"><use href="#i-copy"/></svg>[[Kopyala|Copy]]</button></li>
+      <li data-addr="{{BTC}}"><span class="qrbox">{{BTC_QR}}</span><div class="t"><b>Bitcoin (BTC)</b><small>[[Yalnızca Bitcoin ağı|Bitcoin network only]]</small><code class="addr">{{BTC}}</code></div><button type="button" class="btn sm" data-copy aria-label="[[Bitcoin adresini kopyala|Copy the Bitcoin address]]"><svg aria-hidden="true"><use href="#i-copy"/></svg>[[Kopyala|Copy]]</button></li>
       <li data-addr="{{USDT}}"><span class="qrbox">{{USDT_QR}}</span><div class="t"><b>Tether (USDT)</b><small>[[Yalnızca TRON (TRC-20) ağı|TRON (TRC-20) network only]]</small><code class="addr">{{USDT}}</code></div><button type="button" class="btn sm" data-copy aria-label="[[USDT adresini kopyala|Copy the USDT address]]"><svg aria-hidden="true"><use href="#i-copy"/></svg>[[Kopyala|Copy]]</button></li>
     </ul>
     <div class="card-f">[[Başka bir ağdan gönderilen para kaybolur.|Coins sent over another network are lost.]]</div>

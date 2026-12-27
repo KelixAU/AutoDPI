@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Shuushi0/AutoDPI/internal/ipc"
+	"github.com/Shuushi0/AutoDPI/internal/sysx"
 )
 
 // maint runs one of ipc.MaintActions.
@@ -38,6 +39,9 @@ func (d *Daemon) maint(r ipc.Request) (any, error) {
 		d.quit.Store(true)
 		d.stopSoon()
 		return map[string]any{"stopping": true}, nil
+
+	case "warp-on", "warp-off":
+		return d.warpSwitch(r, r.Action == "warp-on")
 
 	case "flush-dns":
 		if err := flushDNS(); err != nil {
@@ -124,7 +128,7 @@ func (d *Daemon) clearLogs() (any, error) {
 
 func flushDNS() error {
 	if runtime.GOOS == "windows" {
-		return exec.Command("ipconfig", "/flushdns").Run()
+		return exec.Command(sysx.SystemExe("ipconfig.exe"), "/flushdns").Run()
 	}
 	if err := exec.Command("/usr/bin/dscacheutil", "-flushcache").Run(); err != nil {
 		return fmt.Errorf("dscacheutil: %w", err)

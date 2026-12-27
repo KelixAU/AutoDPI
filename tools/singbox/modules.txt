@@ -1,6 +1,5 @@
 github.com/database64128/netx-go
 github.com/database64128/tfo-go/v2
-github.com/fsnotify/fsnotify
 github.com/go-chi/chi/v5
 github.com/gofrs/uuid/v5
 github.com/google/btree
@@ -17,7 +16,6 @@ github.com/sagernet/sing-snell
 github.com/sagernet/sing-tun
 github.com/sagernet/sing-vmess
 github.com/sagernet/smux
-github.com/sagernet/wireguard-go
 github.com/vishvananda/netns
 go.uber.org/multierr
 go.uber.org/zap

@@ -5,9 +5,7 @@
 // of reconcile_test.go: every contact with the machine goes to a fake, nothing
 // real is started and networksetup is never run.
 //
-// Tests named TestArea2Bug_* assert the behaviour a user would expect and FAIL
-// today: each is the reproduction of a confirmed finding. Run just them with
-// -run Area2Bug.
+// Tests named TestArea2Bug_* are named after a bug that was fixed.
 
 package daemon
 

@@ -96,6 +96,43 @@ func TestAPIListCurrentFirst(t *testing.T) {
 	}
 }
 
+// The list a client holds is not sent again, and anything that changes the
+// answer sends it: an entry, the other form of the request, the network the
+// computer is on.
+func TestAPIListIsSentAgainOnlyAfterAChange(t *testing.T) {
+	d, f := rig(t, Options{})
+	_, _ = d.st.Touch("asn:15897", "AS15897")
+	list := func(rev string, all bool) ListResult {
+		t.Helper()
+		out, err := d.handle(context.Background(), ipc.Request{Cmd: "list", All: all, Rev: rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(ListResult)
+	}
+	first := list("", true)
+	if first.Same || first.Rev == "" || len(first.Networks) != 1 {
+		t.Fatalf("the first answer: %+v", first)
+	}
+	if again := list(first.Rev, true); !again.Same || again.Networks != nil {
+		t.Fatalf("nothing changed, and the list came again: %+v", again)
+	}
+	if plain := list(first.Rev, false); plain.Same {
+		t.Fatal("the answer to --all was taken for the plain one")
+	}
+	if _, err := d.st.Add("asn:15897", store.Entry{Domain: "blocked.example.net", Engine: "tlsrec"}); err != nil {
+		t.Fatal(err)
+	}
+	after := list(first.Rev, true)
+	if after.Same || len(after.Networks) != 1 || len(after.Networks[0].Entries) != 1 {
+		t.Fatalf("an entry was added, and the old list stood: %+v", after)
+	}
+	f.set(func(f *fakeSys) { f.net.Key = "asn:1" })
+	if moved := list(after.Rev, true); moved.Same {
+		t.Fatal("the computer moved to another network, and the old list stood")
+	}
+}
+
 func TestAPIPauseResumeKicks(t *testing.T) {
 	d, _ := rig(t, Options{})
 	if _, err := call(t, d, ipc.Request{Cmd: "pause"}); err != nil || !d.st.Paused() {

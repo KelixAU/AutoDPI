@@ -99,7 +99,7 @@ func TestADownloadThatNeverVerifiesIsFetchedForever(t *testing.T) {
 			}
 			break
 		}
-		d.upd.fetch(context.Background(), false)
+		d.upd.fetch(context.Background())
 	}
 	st := d.upd.status()
 	t.Logf("after 24 hourly tries: %d MB downloaded, failed=%v tries=%+v error=%q", served.Load()>>20, st.Failed, d.upd.st.Tries, st.Error)
@@ -143,5 +143,68 @@ func TestAPendingUpdateFromAClockThatWasAhead(t *testing.T) {
 	d.upd.mu.Unlock()
 	if !wanted(d) {
 		t.Errorf("a newer release is held back for a month by an unconfirmed update whose time is in the future (pending=%v)", d.upd.status().Pending)
+	}
+}
+
+// One press of "Install now" on a release whose download does not match its
+// signature is one try, not two: the version is given up after MaxTries
+// presses, and the archive is not fetched twice for each.
+func TestOneInstallPressIsOneDownload(t *testing.T) {
+	d := installRig(t)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	old := update.PublicKey
+	update.PublicKey = pub
+	t.Cleanup(func() { update.PublicKey = old })
+	name := update.Platform() + "99.0.0.zip"
+	sums := []byte(strings.Repeat("0", 64) + "  " + name + "\n") // does not match
+	var fetched atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.zip", func(w http.ResponseWriter, _ *http.Request) { fetched.Add(1); w.Write([]byte("zip")) })
+	mux.HandleFunc("/sums", func(w http.ResponseWriter, _ *http.Request) { w.Write(sums) })
+	mux.HandleFunc("/sig", func(w http.ResponseWriter, _ *http.Request) { w.Write(update.Sign(sums, priv)) })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	d.upd.http = srv.Client()
+	d.upd.mu.Lock()
+	d.upd.staged = nil
+	d.upd.st.Latest = &update.Release{Version: "99.0.0",
+		Archive: update.Asset{Name: name, URL: srv.URL + "/a.zip"},
+		Sums:    update.Asset{Name: "SHA256SUMS", URL: srv.URL + "/sums"},
+		Sig:     update.Asset{Name: "SHA256SUMS.sig", URL: srv.URL + "/sig"}}
+	d.upd.mu.Unlock()
+	if _, err := d.upd.request(context.Background(), ipc.Request{Cmd: "update", Action: "install"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second) // the press runs on its own; loopback takes milliseconds
+	d.upd.work.Lock()
+	defer d.upd.work.Unlock()
+	st := pendingState(d)
+	if n := fetched.Load(); n != 1 || st.Fetches == nil || st.Fetches.N != 1 {
+		t.Fatalf("one press: %d downloads, tries %+v failed=%q; want one of each", n, st.Fetches, st.Failed)
+	}
+}
+
+// A press of "Install now" that waits for a check, which then finds the
+// release withdrawn (deleted, or made a draft again): there is nothing to
+// install, and the settings line must not say that an install failed.
+func TestAnInstallPressForAWithdrawnReleaseEndsQuietly(t *testing.T) {
+	d := installRig(t)
+	d.upd.mu.Lock()
+	d.upd.staged = nil
+	d.upd.st.Latest = &update.Release{Version: "99.0.0"}
+	d.upd.mu.Unlock()
+	d.upd.work.Lock() // the scheduled check is running
+	if _, err := d.upd.request(context.Background(), ipc.Request{Cmd: "update", Action: "install"}); err != nil {
+		t.Fatal(err)
+	}
+	d.upd.mu.Lock()
+	d.upd.st.Latest = nil // its answer: the release is gone
+	d.upd.mu.Unlock()
+	d.upd.work.Unlock()
+	time.Sleep(300 * time.Millisecond)
+	d.upd.work.Lock() // the press is done
+	defer d.upd.work.Unlock()
+	if st := d.upd.status(); st.Error != "" || d.restart.Load() {
+		t.Errorf("a press with nothing to install shows error %q (%s), restart=%v", st.Error, st.ErrorKind, d.restart.Load())
 	}
 }

@@ -45,9 +45,10 @@ type DoH struct {
 	// learned on it stayed with the router instead of the provider.
 	Trace []string
 
-	mu    sync.Mutex
-	last  int                   // index into Bases of the server that answered last
-	conns map[*dohConn]struct{} // every connection the transport has open
+	mu     sync.Mutex
+	last   int                   // index into Bases of the server that answered last
+	conns  map[*dohConn]struct{} // every connection the transport has open
+	resets int                   // counts Reset: a connection begun before one is not used after it
 }
 
 // dohConn is a connection of the DoH transport that Reset can close.
@@ -75,14 +76,22 @@ func NewDoHServers(d *Dialer, servers []string) *DoH {
 	doh := &DoH{conns: map[*dohConn]struct{}{}}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			doh.mu.Lock()
+			began := doh.resets
+			doh.mu.Unlock()
 			c, err := d.DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
 			tc := &dohConn{Conn: c, d: doh}
 			doh.mu.Lock()
+			defer doh.mu.Unlock()
+			if doh.resets != began {
+				// It leaves by the network before, which may still be up.
+				c.Close()
+				return nil, errors.New("doh: reset while connecting")
+			}
 			doh.conns[tc] = struct{}{}
-			doh.mu.Unlock()
 			return tc, nil
 		},
 		ForceAttemptHTTP2: true,
@@ -103,7 +112,7 @@ func NewDoHServers(d *Dialer, servers []string) *DoH {
 		// kept asking (measured: over 30 s). A ping after a while without a
 		// frame, and 3 s for its reply, ends such a connection; and a lookup
 		// that failed on every server closes the connections at once (each,
-		// Reset). Not a short interval: the health check keeps the
+		// closeConns). Not a short interval: the health check keeps the
 		// connection in use, so a 5 s ping went out every few seconds for as
 		// long as the service ran, and a phone sharing its line never got to
 		// put its radio to sleep.
@@ -113,7 +122,9 @@ func NewDoHServers(d *Dialer, servers []string) *DoH {
 	for _, s := range CleanServers(servers) {
 		bases = append(bases, "https://"+HostForURL(s))
 	}
-	doh.Client = &http.Client{Transport: tr}
+	// A resolver answers itself. Followed, a redirect could take the question,
+	// which holds the site's name, to plain HTTP.
+	doh.Client = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	doh.Bases = bases
 	for _, s := range DefaultDoHServers {
 		doh.Trace = append(doh.Trace, "https://"+HostForURL(s))
@@ -122,8 +133,9 @@ func NewDoHServers(d *Dialer, servers []string) *DoH {
 }
 
 // Reset closes the connections, so the next query opens a new one. For the
-// moment the network comes back, and for a lookup that failed on every
-// server: what was open is dead, and nothing has said so yet.
+// moment the network comes back or is another one, and (closeConns) for a
+// lookup that failed on every server: what was open is dead, and nothing has
+// said so yet.
 //
 // Closing only the idle ones is not enough. HTTP/2 counts a connection as in
 // use until the query that just timed out has let go of it, which is a
@@ -134,6 +146,15 @@ func (d *DoH) Reset() {
 	if d == nil || d.Client == nil {
 		return
 	}
+	d.mu.Lock()
+	d.resets++
+	d.mu.Unlock()
+	d.closeConns()
+}
+
+// closeConns is Reset without the connections still being made: one lookup
+// that gave up says nothing about those.
+func (d *DoH) closeConns() {
 	d.mu.Lock()
 	open := make([]*dohConn, 0, len(d.conns))
 	for c := range d.conns {
@@ -237,7 +258,7 @@ func (d *DoH) each(ctx context.Context, wait time.Duration, fn func(ctx context.
 	// other lookups may be using them. And not when a server replied, with
 	// whatever it was: its connection is alive.
 	if ctx.Err() == nil && silent {
-		d.Reset()
+		d.closeConns()
 	}
 	return errors.Join(errs...)
 }
@@ -428,7 +449,7 @@ func (d *DoH) publicIPOne(ctx context.Context, base string) (netip.Addr, error) 
 	if resp.StatusCode != http.StatusOK {
 		return netip.Addr{}, answered{fmt.Errorf("trace: HTTP %d", resp.StatusCode)}
 	}
-	sc := bufio.NewScanner(resp.Body)
+	sc := bufio.NewScanner(io.LimitReader(resp.Body, 16<<10))
 	for sc.Scan() {
 		if v, ok := strings.CutPrefix(sc.Text(), "ip="); ok {
 			return netip.ParseAddr(strings.TrimSpace(v))

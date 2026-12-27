@@ -24,7 +24,10 @@
       {
         "action": "route",
         "domain_regex": [
-          "^[^.]+$"
+          "^[^.]+$",
+          "(^|\\.)(tplink[a-z]+\\.net|(routerlogin|orbilogin|mywifiext)\\.(net|com)|(router|repeater)\\.asus\\.com|asusrouter\\.com|fritz\\.box|homerouter\\.cpe|hi\\.link|speedport\\.ip|tendawifi\\.com|mwlogin\\.net|miwifi\\.com)$",
+          "(^|\\.)(10|168\\.192|254\\.169|(1[6-9]|2[0-9]|3[01])\\.172)\\.in-addr\\.arpa$",
+          "(^|\\.)([cd]\\.f|[89ab]\\.e\\.f)\\.ip6\\.arpa$"
         ],
         "server": "local"
       },
@@ -66,11 +69,13 @@
       {
         "server": "1.1.1.1",
         "tag": "doh",
+        "tcp_keep_alive": "60s",
         "type": "https"
       },
       {
         "server": "1.0.0.1",
         "tag": "doh2",
+        "tcp_keep_alive": "60s",
         "type": "https"
       },
       {
@@ -113,7 +118,15 @@
   },
   "outbounds": [
     {
+      "connect_timeout": "15s",
       "tag": "direct",
+      "tcp_keep_alive": "60s",
+      "type": "direct"
+    },
+    {
+      "connect_timeout": "10s",
+      "tag": "engines",
+      "tcp_keep_alive": "60s",
       "type": "direct"
     },
     {
@@ -172,7 +185,7 @@
         "inbound": [
           "tlsrec-in"
         ],
-        "outbound": "direct"
+        "outbound": "engines"
       },
       {
         "action": "reject",
@@ -193,7 +206,7 @@
         "inbound": [
           "tlsspoof-in"
         ],
-        "outbound": "direct"
+        "outbound": "engines"
       },
       {
         "action": "sniff",
@@ -208,19 +221,31 @@
         ]
       },
       {
+        "action": "route-options",
+        "mode": "and",
+        "rules": [
+          {
+            "network": [
+              "udp"
+            ]
+          },
+          {
+            "invert": true,
+            "protocol": [
+              "quic"
+            ]
+          }
+        ],
+        "type": "logical",
+        "udp_timeout": "5m"
+      },
+      {
         "network": [
           "udp"
         ],
         "outbound": "direct",
         "port": [
           5353
-        ]
-      },
-      {
-        "outbound": "direct",
-        "process_name": [
-          "ciadpi",
-          "autodpi"
         ]
       },
       {
@@ -234,6 +259,23 @@
         ],
         "port": [
           443
+        ],
+        "rule_set": [
+          "blocked-tlsrec",
+          "blocked-ciadpi",
+          "blocked-tlsspoof"
+        ]
+      },
+      {
+        "network": [
+          "tcp"
+        ],
+        "outbound": "observer",
+        "port": [
+          443
+        ],
+        "protocol": [
+          "tls"
         ],
         "rule_set": [
           "blocked-tlsrec",

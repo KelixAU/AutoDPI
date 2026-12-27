@@ -275,16 +275,38 @@ func TestArea1_ReadFirstFlightBoundaries(t *testing.T) {
 }
 
 func TestArea1_ReadFirstFlightTimeoutMidRecord(t *testing.T) {
+	max := MaxFlightTime
+	MaxFlightTime = 400 * time.Millisecond
+	defer func() { MaxFlightTime = max }()
 	s := &scripted{chunks: [][]byte{{0x16, 3, 1, 0x01, 0x00, 1, 2, 3}}}
 	t0 := time.Now()
 	got, isTLS, err := ReadFirstFlight(s, 150*time.Millisecond)
 	if err == nil || !isTLS || len(got) != 8 {
 		t.Fatalf("%v %v %d", err, isTLS, len(got))
 	}
-	if time.Since(t0) > time.Second {
-		t.Fatal("slow")
+	// A client that has begun its flight has MaxFlightTime for it, not wait.
+	if d := time.Since(t0); d < 300*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("gave up after %v", d)
 	}
 	if !s.dl.IsZero() {
 		t.Fatal("deadline left set after timeout")
+	}
+}
+
+// A client that pauses inside its ClientHello for longer than wait is still
+// read to the end: given up on, its half hello could only go out as it was.
+func TestReadFirstFlightWaitsForAClientThatHasBegun(t *testing.T) {
+	hello := clientHello(t, "pause.test")
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go func() {
+		b.Write(hello[:40])
+		time.Sleep(400 * time.Millisecond)
+		b.Write(hello[40:])
+	}()
+	got, isTLS, err := ReadFirstFlight(a, 150*time.Millisecond)
+	if err != nil || !isTLS || !bytes.Equal(got, hello) {
+		t.Fatalf("err=%v isTLS=%v, %d of %d bytes", err, isTLS, len(got), len(hello))
 	}
 }

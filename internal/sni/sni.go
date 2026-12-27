@@ -120,6 +120,83 @@ func OffersTLS13(b []byte) bool {
 	return false
 }
 
+// SessionID returns the legacy_session_id of the ClientHello at the start of
+// b; ok is false when b cannot be read as one that far.
+func SessionID(b []byte) (id []byte, ok bool) {
+	if len(b) < 5 || b[0] != 0x16 || b[1] != 0x03 {
+		return nil, false
+	}
+	body := handshakeBytes(b)
+	if len(body) < 4 || body[0] != 0x01 {
+		return nil, false
+	}
+	c := cursor{b: body[4:]}
+	c.skip(2 + 32) // legacy_version + random
+	id = c.take(c.u8())
+	return id, !c.bad
+}
+
+// Random returns the random value of the ClientHello at the start of b, which no
+// other ClientHello has; ok is false when b cannot be read as one that far.
+func Random(b []byte) (r [32]byte, ok bool) {
+	if len(b) < 5 || b[0] != 0x16 || b[1] != 0x03 {
+		return r, false
+	}
+	body := handshakeBytes(b)
+	if len(body) < 4+2+32 || body[0] != 0x01 {
+		return r, false
+	}
+	copy(r[:], body[4+2:])
+	return r, true
+}
+
+// ServerSession reads the ServerHello at the start of b, the server's first
+// bytes: the session ID it carries, and whether it selects TLS 1.3 (a
+// supported_versions extension saying so; a HelloRetryRequest has one too).
+// ok is false when b does not hold a whole ServerHello.
+//
+// A TLS 1.3 server must send back the session ID of the ClientHello it
+// answers (RFC 8446, 4.1.3), which tells whose ClientHello that was. A TLS 1.2
+// server picks its own, so there the ID says nothing.
+func ServerSession(b []byte) (id []byte, tls13, ok bool) {
+	if len(b) < 5 || b[0] != 0x16 || b[1] != 0x03 {
+		return nil, false, false
+	}
+	body := handshakeBytes(b)
+	if len(body) < 4 || body[0] != 0x02 {
+		return nil, false, false
+	}
+	n := int(body[1])<<16 | int(body[2])<<8 | int(body[3])
+	if len(body)-4 < n {
+		return nil, false, false // the rest is still on its way
+	}
+	c := cursor{b: body[4 : 4+n]}
+	c.skip(2 + 32) // legacy_version + random
+	id = c.take(c.u8())
+	c.skip(2 + 1) // cipher_suite + compression_method
+	if c.bad {
+		return nil, false, false
+	}
+	if c.left() == 0 {
+		return id, false, true // no extensions: TLS 1.2 or older
+	}
+	ext := cursor{b: c.take(c.u16())}
+	if c.bad {
+		return nil, false, false
+	}
+	for ext.left() >= 4 {
+		typ, l := ext.u16(), ext.u16()
+		data := ext.take(l)
+		if ext.bad {
+			return nil, false, false
+		}
+		if typ == 0x002b { // supported_versions: the selected version
+			return id, len(data) == 2 && data[0] == 0x03 && data[1] == 0x04, true
+		}
+	}
+	return id, false, true
+}
+
 // handshakeBytes returns the payload of the consecutive handshake records at
 // the start of b (a cut-short last record is tolerated). With a single record
 // it aliases b.
@@ -146,34 +223,35 @@ func handshakeBytes(b []byte) []byte {
 	return out
 }
 
-const (
-	// MaxFlight bounds how many bytes of a multi-record ClientHello are buffered.
-	MaxFlight = 64 << 10
-	// MaxFlightTime bounds how long a client may take to deliver its first flight
-	// however steadily it keeps sending; the wait argument of ReadFirstFlight is
-	// the longest it may stay silent.
-	MaxFlightTime = 20 * time.Second
-)
+// MaxFlight bounds how many bytes of a multi-record ClientHello are buffered.
+const MaxFlight = 64 << 10
+
+// MaxFlightTime bounds how long a client may take to deliver its first flight
+// once it has begun it; the wait argument of ReadFirstFlight is how long it
+// may stay silent before it begins. A variable for the tests.
+var MaxFlightTime = 20 * time.Second
 
 // ReadFirstFlight reads the client's first flight from c: the TLS record that
 // starts a ClientHello and, when the handshake message is longer than that
 // record, the records that continue it (up to MaxFlight bytes). The client may
-// stay silent for at most wait between reads. For anything that does not look
-// like TLS (or is too large to buffer) it returns the bytes read so far with
-// isTLS=false so the caller can forward them untouched. Bytes after the
-// ClientHello stay unread.
+// stay silent for at most wait before its first byte; once it has begun a TLS
+// record it has until MaxFlightTime (given up on after wait, a half hello could
+// only go out on the real path, where a blocked name is cut). For anything
+// that does not look like TLS (or is too large to buffer) it returns the bytes
+// read so far with isTLS=false so the caller can forward them untouched. Bytes
+// after the ClientHello stay unread.
 func ReadFirstFlight(c net.Conn, wait time.Duration) (data []byte, isTLS bool, err error) {
 	defer c.SetReadDeadline(time.Time{})
 	abs := time.Now().Add(MaxFlightTime)
+	buf := make([]byte, 0, 2048)
 	read := func(p []byte) (int, error) {
-		dl := time.Now().Add(wait)
-		if dl.After(abs) {
-			dl = abs
+		dl := abs
+		if w := time.Now().Add(wait); len(buf) == 0 && w.Before(abs) {
+			dl = w
 		}
 		_ = c.SetReadDeadline(dl)
 		return c.Read(p)
 	}
-	buf := make([]byte, 0, 2048)
 	// fill reads until buf holds upto bytes.
 	fill := func(upto int) error {
 		if cap(buf) < upto {

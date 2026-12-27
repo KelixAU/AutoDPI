@@ -5,9 +5,11 @@
       {
         "server": "9.9.9.9",
         "tag": "doh",
+        "tcp_keep_alive": "60s",
         "type": "https"
       }
-    ]
+    ],
+    "strategy": "ipv4_only"
   },
   "inbounds": [
     {
@@ -40,7 +42,15 @@
   },
   "outbounds": [
     {
+      "connect_timeout": "15s",
       "tag": "direct",
+      "tcp_keep_alive": "60s",
+      "type": "direct"
+    },
+    {
+      "connect_timeout": "10s",
+      "tag": "engines",
+      "tcp_keep_alive": "60s",
       "type": "direct"
     },
     {
@@ -99,7 +109,7 @@
         "inbound": [
           "tlsrec-in"
         ],
-        "outbound": "direct"
+        "outbound": "engines"
       },
       {
         "action": "reject",
@@ -120,7 +130,7 @@
         "inbound": [
           "tlsspoof-in"
         ],
-        "outbound": "direct"
+        "outbound": "engines"
       },
       {
         "action": "sniff",
@@ -135,6 +145,25 @@
         ]
       },
       {
+        "action": "route-options",
+        "mode": "and",
+        "rules": [
+          {
+            "network": [
+              "udp"
+            ]
+          },
+          {
+            "invert": true,
+            "protocol": [
+              "quic"
+            ]
+          }
+        ],
+        "type": "logical",
+        "udp_timeout": "5m"
+      },
+      {
         "network": [
           "udp"
         ],
@@ -146,14 +175,30 @@
       {
         "outbound": "direct",
         "process_name": [
-          "ciadpi",
-          "autodpi",
           "example"
         ]
       },
       {
         "ip_is_private": true,
         "outbound": "direct"
+      },
+      {
+        "network": [
+          "tcp"
+        ],
+        "outbound": "observer",
+        "port": [
+          443,
+          8443
+        ],
+        "protocol": [
+          "tls"
+        ],
+        "rule_set": [
+          "blocked-tlsrec",
+          "blocked-ciadpi",
+          "blocked-tlsspoof"
+        ]
       },
       {
         "action": "route-options",

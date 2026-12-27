@@ -9,22 +9,22 @@ $ErrorActionPreference = 'Continue'
 $support = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'AutoDPI'
 
 # Texts come in pairs, T 'Türkçe' 'English', in the language autodpi uses
-# (AUTODPI_LANG, the settings, the display language); without the installed
-# autodpi.exe the display language decides.
+# (AUTODPI_LANG, the settings, the display language). The settings file is only
+# read: before the first install any user can make the folder it is in, so
+# nothing in there may be run from here.
 $script:TR = (Get-UICulture).TwoLetterISOLanguageName -eq 'tr'
-$installed = Join-Path $support 'autodpi.exe'
-if (Test-Path $installed) {
-    # In a try: an autodpi.exe that may not run (blocked by a security
-    # program or policy) throws here, and when this script is called from the
-    # menu that ended the whole brake before it had stopped anything.
-    try { $lang = & $installed lang 2>$null } catch { $lang = $null }
-    if ($lang) { $script:TR = "$lang".Trim() -eq 'tr' }
+$lang = "$env:AUTODPI_LANG"
+if ($lang -notmatch '^\s*(tr|en)(?![a-z])') {
+    try { $lang = "$((Get-Content -Raw -Encoding UTF8 (Join-Path $support 'config.json') -ErrorAction Stop | ConvertFrom-Json).language)" } catch { $lang = '' }
 }
+if ($lang -match '^\s*(tr|en)(?![a-z])') { $script:TR = $Matches[1] -eq 'tr' }
 function T([string]$trText, [string]$enText) { if ($script:TR) { $trText } else { $enText } }
 
 # Without administrator rights every command below fails without a word, and
 # the lines at the end would still say that it is done.
-if (-not [bool](& "$env:SystemRoot\System32\whoami.exe" /groups | Select-String -SimpleMatch 'S-1-16-12288')) {
+# Not by the SystemRoot variable: the user can write it, and this is elevated.
+$whoami = Join-Path ([Environment]::SystemDirectory) 'whoami.exe'
+if (-not [bool](& $whoami /groups | Select-String -SimpleMatch 'S-1-16-12288')) {
     Write-Host (T 'Acil fren yönetici PowerShell ister: Başlat''a sağ tık > Terminal (Yönetici), sonra yeniden çalıştırın. Hiçbir şey değiştirilmedi.' 'The emergency brake needs an administrator PowerShell: right-click Start > Terminal (Admin), then run it again. Nothing was changed.') -ForegroundColor Red
     exit 1
 }
@@ -34,30 +34,48 @@ if (-not [bool](& "$env:SystemRoot\System32\whoami.exe" /groups | Select-String 
 # recovery actions off first (no actions, failure flag off); the service sets
 # them again the next time it is started (service.RefreshJob).
 # (cmd /c: Windows PowerShell 5.1 drops the empty actions= argument otherwise.)
-cmd.exe /c 'sc.exe failure AutoDPI reset= 0 actions= ""' | Out-Null
-sc.exe failureflag AutoDPI 0 | Out-Null
-
-# -NoWait: without it Stop-Service waits for as long as the service stays in
-# "stop pending", which for a stuck one is for ever, and nothing below would
-# run. Ten seconds for an orderly stop, then the process is ended.
-Stop-Service -Name AutoDPI -Force -NoWait -ErrorAction SilentlyContinue
-for ($i = 0; $i -lt 20; $i++) {
-    $svc = Get-Service -Name AutoDPI -ErrorAction SilentlyContinue
-    if (-not $svc -or $svc.Status -eq 'Stopped') { break }
-    Start-Sleep -Milliseconds 500
+function Stop-Recovery {
+    cmd.exe /c 'sc.exe failure AutoDPI reset= 0 actions= ""' | Out-Null
+    sc.exe failureflag AutoDPI 0 | Out-Null
 }
-# Still alive (stuck in STOP_PENDING)? End the service process itself.
-$q = sc.exe queryex AutoDPI | Select-String 'PID\s*:\s*(\d+)'
-if ($q) {
-    $svcPid = [int]$q.Matches[0].Groups[1].Value
-    if ($svcPid -gt 0) { Stop-Process -Id $svcPid -Force -ErrorAction SilentlyContinue }
+function Stop-AutoDPI {
+    Stop-Recovery
+    # -NoWait: without it Stop-Service waits for as long as the service stays in
+    # "stop pending", which for a stuck one is for ever, and nothing below would
+    # run. Ten seconds for an orderly stop, then the process is ended.
+    Stop-Service -Name AutoDPI -Force -NoWait -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20; $i++) {
+        $svc = Get-Service -Name AutoDPI -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq 'Stopped') { break }
+        Start-Sleep -Milliseconds 500
+    }
+    # Still alive (stuck in STOP_PENDING)? End the service process itself.
+    $q = sc.exe queryex AutoDPI | Select-String 'PID\s*:\s*(\d+)'
+    if ($q) {
+        $svcPid = [int]$q.Matches[0].Groups[1].Value
+        if ($svcPid -gt 0) { Stop-Process -Id $svcPid -Force -ErrorAction SilentlyContinue }
+    }
+    # A foreground "autodpi daemon" (trial) and helpers from the install dir.
+    Get-CimInstance Win32_Process -Filter "Name='autodpi.exe'" |
+        Where-Object { $_.CommandLine -match '\sdaemon(\s|$)' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$support\bin\", 'OrdinalIgnoreCase') } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
 }
-# A foreground "autodpi daemon" (trial) and helpers from the install dir.
-Get-CimInstance Win32_Process -Filter "Name='autodpi.exe'" |
-    Where-Object { $_.CommandLine -match '\sdaemon(\s|$)' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$support\bin\", 'OrdinalIgnoreCase') } |
-    Stop-Process -Force -ErrorAction SilentlyContinue
+# A service that is down because it crashed (its last exit code says so; 1077:
+# not started since the boot) comes back within ten seconds all the same: that
+# start was queued when it crashed, and what is switched off now does not take
+# it back. So it is waited for, and stopped once more; it has switched the
+# recovery on again by the time it runs.
+$was = Get-CimInstance Win32_Service -Filter "Name='AutoDPI'" -ErrorAction SilentlyContinue
+Stop-AutoDPI
+if ($was -and $was.State -eq 'Stopped' -and $was.ExitCode -notin 0, 1077) {
+    for ($i = 0; $i -lt 24; $i++) {
+        Start-Sleep -Milliseconds 500
+        Stop-Recovery
+        if ((Get-Service -Name AutoDPI -ErrorAction SilentlyContinue).Status -eq 'Running') { Stop-AutoDPI; break }
+    }
+}
 Start-Sleep -Seconds 1
 # The wintun adapter, its routes and its DNS go away with sing-box; drop
 # anything the TUN answered from the DNS client cache.
@@ -68,6 +86,13 @@ Clear-DnsClientCache
 $wd = Get-CimInstance Win32_SystemDriver -Filter "Name='WinDivert'" -ErrorAction SilentlyContinue
 if ($wd -and $wd.PathName -like '*\sing-box\windivert\*' -and -not (Get-Process sing-box -ErrorAction SilentlyContinue)) {
     sc.exe stop WinDivert | Out-Null
+}
+
+# AutoDPI keeps Cloudflare WARP's service stopped while no site needs it
+# (internal/warp). Given back, or the WARP app would find no service.
+if (Select-String -Path "$support\config.json" -Pattern '"warp_proxy_port"' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) {
+    Set-Service -Name CloudflareWARP -StartupType Automatic -ErrorAction SilentlyContinue
+    Start-Service -Name CloudflareWARP -ErrorAction SilentlyContinue
 }
 
 # The tray app (and its window) may stay: it does not touch the network, it

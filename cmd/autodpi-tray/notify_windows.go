@@ -27,7 +27,10 @@ const (
 	systrayCls = "SystrayClass"
 )
 
-// notifyIconData is NOTIFYICONDATAW as fyne.io/systray declares it.
+// notifyIconData is NOTIFYICONDATAW. Not as fyne.io/systray declares it:
+// there uTimeout and uVersion are two fields, but in shellapi.h they are a
+// union, so the balloon's title and flags sat 4 bytes past where the shell
+// reads them (and cbSize was 984, not the 976 of the real structure).
 type notifyIconData struct {
 	Size                       uint32
 	Wnd                        windows.Handle
@@ -36,7 +39,7 @@ type notifyIconData struct {
 	Tip                        [128]uint16
 	State, StateMask           uint32
 	Info                       [256]uint16
-	Timeout, Version           uint32
+	TimeoutOrVersion           uint32 // union { uTimeout; uVersion; }
 	InfoTitle                  [64]uint16
 	InfoFlags                  uint32
 	GuidItem                   windows.GUID

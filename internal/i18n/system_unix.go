@@ -19,7 +19,14 @@ func systemLanguage() string {
 		}
 	}
 	if runtime.GOOS == "darwin" {
-		if out, err := exec.Command("/usr/bin/defaults", "read", "-g", "AppleLanguages").Output(); err == nil {
+		// The user's choice, then the Mac's own. The service is root, which has
+		// none: it put its question about the missing app and its audit's
+		// findings in English on a Turkish Mac.
+		for _, domain := range []string{"-g", "/Library/Preferences/.GlobalPreferences"} {
+			out, err := exec.Command("/usr/bin/defaults", "read", domain, "AppleLanguages").Output()
+			if err != nil {
+				continue
+			}
 			// ( "tr-TR", "en-US" )
 			for _, f := range strings.FieldsFunc(string(out), func(r rune) bool { return strings.ContainsRune("()\", \n\t", r) }) {
 				return f

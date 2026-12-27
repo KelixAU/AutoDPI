@@ -41,11 +41,7 @@ func TestConfigurationsAreUnchanged(t *testing.T) {
 	engines := []Engine{
 		{Name: "tlsrec", Kind: TLSRecord, Port: 21081}, {Name: "ciadpi", Kind: Socks, Port: 21082},
 		{Name: "tlsspoof", Kind: TLSSpoof, Port: 21083}, {Name: "tlsfrag", Kind: TLSSegment, Port: 21084},
-		{Name: "warp", Kind: WireGuard, Port: 21085},
-	}
-	wg := &WireGuardProfile{
-		PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		Addresses: []string{"172.16.0.2/32", "2606:4700:110:8a36::2/128"}, MTU: 1280, Endpoint: "engage.cloudflareclient.com", Port: 2408,
+		{Name: "warp", Kind: Socks, Port: 21085},
 	}
 	// The suffixes the daemon passes: the built-in list (it adds the user's
 	// own). Four hand-picked ones stood here once, and the "fresh install"
@@ -53,9 +49,9 @@ func TestConfigurationsAreUnchanged(t *testing.T) {
 	local := domain.LocalSuffixes()
 	// What the daemon passes for a fresh install (daemon.startSingBox with
 	// config.Default): three engines, the QUIC block, ipv4_only, the
-	// gateway as the local resolver, log level fatal.
+	// gateway as the local resolver, log level error.
 	fresh := Options{Engines: engines[:3], ObserverPort: 21080, RuleDir: "/run/autodpi", Tun: true,
-		BlockQUIC: true, IPv4Only: true, LocalDNS: "192.168.1.1", LocalSuffixes: local, LogLevel: "error"}
+		BlockQUIC: true, LocalDNS: "192.168.1.1", LocalSuffixes: local, LogLevel: "error"}
 	with := func(f func(o *Options)) Options {
 		o := fresh
 		f(&o)
@@ -70,27 +66,19 @@ func TestConfigurationsAreUnchanged(t *testing.T) {
 		{"windows-default", "windows", with(func(o *Options) { o.StrictRoute = true })},
 		{"windows-ipv6", "windows", with(func(o *Options) { o.StrictRoute, o.IPv6 = true, true })},
 		{"every-engine-with-warp", "darwin", with(func(o *Options) {
-			o.Engines, o.WireGuard, o.IPv6 = engines, wg, true
+			o.Engines, o.IPv6 = engines, true
 			o.DoH = []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"}
 		})},
 		{"one-resolver-own-settings", "darwin", with(func(o *Options) {
-			o.DoH, o.BlockQUIC, o.IPv4Only, o.LocalDNS, o.LocalSuffixes = []string{"9.9.9.9"}, false, false, "", nil
+			o.DoH, o.BlockQUIC, o.LocalDNS, o.LocalSuffixes = []string{"9.9.9.9"}, false, "", nil
 			o.SpoofSNI, o.ObservePorts, o.DirectProcs, o.LogLevel = "example.org", []int{443, 8443}, []string{"example"}, "warn"
 		})},
 		{"test-inbound", "darwin", with(func(o *Options) { o.Tun, o.TestPort = false, 21090 })},
 		// Inputs none of the cases above varies, each of which has code of
-		// its own in Build: one resolver WITH the gateway's local rules; an
-		// IPv6 network with ipv4_only switched off; a single engine with the
-		// QUIC block; a WARP profile that is not the usual endpoint and port
-		// and has no IPv6 network under it; an IPv6 gateway.
+		// its own in Build: one resolver WITH the gateway's local rules; a
+		// single engine with the QUIC block; an IPv6 gateway.
 		{"one-resolver-with-gateway", "darwin", with(func(o *Options) { o.DoH = []string{"9.9.9.9"} })},
-		{"ipv6-without-ipv4-only", "darwin", with(func(o *Options) { o.IPv6, o.IPv4Only = true, false })},
 		{"one-engine", "darwin", with(func(o *Options) { o.Engines = engines[1:2] })},
-		{"warp-own-endpoint", "darwin", with(func(o *Options) {
-			w := *wg
-			w.Endpoint, w.Port, w.MTU = "162.159.192.1", 4500, 1420
-			o.Engines, o.WireGuard = engines[3:], &w
-		})},
 		{"ipv6-gateway", "darwin", with(func(o *Options) { o.IPv6, o.LocalDNS = true, "fe80::1" })},
 		{"ipv6-gateway-global", "darwin", with(func(o *Options) { o.IPv6, o.LocalDNS = true, "2a02:ff0:1::1" })},
 	}
@@ -223,7 +211,7 @@ func TestRuleSetFilesAreUnchanged(t *testing.T) {
 func TestSitesToLeaveAloneComeBeforeEverythingThatWouldTouchThem(t *testing.T) {
 	engines := []Engine{{Name: "tlsrec", Kind: TLSRecord, Port: 21081}, {Name: "ciadpi", Kind: Socks, Port: 21082}}
 	o := Options{Engines: engines, ObserverPort: 21080, RuleDir: "/run/autodpi", Tun: true, BlockQUIC: true,
-		IPv4Only: true, LocalDNS: "192.168.1.1", LogLevel: "error", DirectDomains: []string{"bank.example.com", "portal.example.edu"}}
+		LocalDNS: "192.168.1.1", LogLevel: "error", DirectDomains: []string{"bank.example.com", "portal.example.edu"}}
 	b, err := Build(o)
 	if err != nil {
 		t.Fatal(err)

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,94 +129,6 @@ func r4Dial(t testing.TB, proxy, target string) (net.Conn, error) {
 	return socks.Dial(ctx, nil, proxy, host, port)
 }
 
-type r4srv struct {
-	name string
-	h    func(c net.Conn)
-}
-
-// What each kind of server makes of a flow, with production timing scaled down
-// (hedge 200 ms, first byte 1.5 s, connect 1 s): outcome, duration, event, dead.
-func TestRegressServerBehaviours(t *testing.T) {
-	eng, err := fakenet.NewSplitEngine()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(eng.Close)
-	cases := []r4srv{
-		{"never answers", func(c net.Conn) { _, _ = readRecord(c); time.Sleep(5 * time.Second) }},
-		{"answers after 1.2s (< first byte)", func(c net.Conn) {
-			_, _ = readRecord(c)
-			time.Sleep(1200 * time.Millisecond)
-			c.Write(r4ServerHello)
-			io.Copy(io.Discard, c)
-		}},
-		{"answers after 1.8s (> first byte)", func(c net.Conn) {
-			_, _ = readRecord(c)
-			time.Sleep(1800 * time.Millisecond)
-			c.Write(r4ServerHello)
-			io.Copy(io.Discard, c)
-		}},
-		{"reset after hello", func(c net.Conn) {
-			_, _ = readRecord(c)
-			c.(*net.TCPConn).SetLinger(0)
-		}},
-		{"TLS alert", func(c net.Conn) {
-			_, _ = readRecord(c)
-			c.Write([]byte{0x15, 3, 3, 0, 2, 2, 40})
-		}},
-		{"half header then stall", func(c net.Conn) {
-			_, _ = readRecord(c)
-			c.Write([]byte{0x16, 3})
-			time.Sleep(5 * time.Second)
-		}},
-		{"close write only", func(c net.Conn) {
-			_, _ = readRecord(c)
-			c.(*net.TCPConn).CloseWrite()
-			time.Sleep(3 * time.Second)
-		}},
-		{"HTTP reply (not TLS)", func(c net.Conn) {
-			_, _ = readRecord(c)
-			c.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
-		}},
-	}
-	for _, sc := range cases {
-		t.Run(sc.name, func(t *testing.T) {
-			srv := rawServer(t, sc.h)
-			var un atomic.Value
-			o, addr, evs := obsFor(t, srv, func(o *Options) {
-				o.Engines = func() []Engine {
-					return []Engine{{Name: "split", Addr: eng.Addr()}, {Name: "split2", Addr: eng.Addr()}}
-				}
-				o.Hedge = 200 * time.Millisecond
-				o.FirstByte = 1500 * time.Millisecond
-				o.ConnectTimeout = time.Second
-				o.Unopened = func(e Event) { un.Store(e) }
-			})
-			c, err := r4Dial(t, addr, srv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer c.Close()
-			t0 := time.Now()
-			_ = c.SetDeadline(time.Now().Add(8 * time.Second))
-			c.Write(r4Hello("site.test", 600))
-			b := make([]byte, 64)
-			n, rerr := c.Read(b)
-			took := time.Since(t0)
-			var ev string
-			select {
-			case e := <-evs:
-				ev = fmt.Sprintf("%s engine=%s blocked=%v results=%v", e.Outcome, e.Engine, e.Blocked, e.Results)
-			case <-time.After(300 * time.Millisecond):
-				ev = "none"
-			}
-			u, _ := un.Load().(Event)
-			t.Logf("client got %d bytes % x err=%v after %v | event: %s | unopened: %v | dead=%d",
-				n, b[:min(n, 9)], rerr, took.Round(10*time.Millisecond), ev, u.Results, o.DeadLen())
-		})
-	}
-}
-
 // r4Engine is a SOCKS5 engine that ignores the target and connects to to.
 func r4Engine(t *testing.T, ln net.Listener, to string) {
 	t.Cleanup(func() { ln.Close() })
@@ -300,41 +211,92 @@ func TestRegressEngineRestartParksSite(t *testing.T) {
 	}
 }
 
-// A DPI that drops (no reset) the plain and the record-fragmented ClientHello,
-// while the second engine gets through. Without escalate_on_silence the ladder
-// stops at the first engine: the site never opens and is never listed.
-func TestRegressDropDPIWhereOnlySecondEngineWorks(t *testing.T) {
-	silent := rawServer(t, func(c net.Conn) { _, _ = readRecord(c); time.Sleep(4 * time.Second) })
-	good := echoTLS(t)
-	lnA, _ := net.Listen("tcp", "127.0.0.1:0")
-	r4Engine(t, lnA, silent)
-	lnB, _ := net.Listen("tcp", "127.0.0.1:0")
-	r4Engine(t, lnB, good)
-	for _, esc := range []bool{false, true} {
-		o, addr, evs := obsFor(t, silent, func(o *Options) {
-			o.Engines = func() []Engine {
-				return []Engine{{Name: "tlsrec", Addr: lnA.Addr().String()}, {Name: "ciadpi", Addr: lnB.Addr().String()}}
+// A line that lost the ClientHello several times brings the answer late. The
+// engines have started long before, so waiting for it takes nothing from them.
+func TestALateAnswerIsWaitedFor(t *testing.T) {
+	srv := rawServer(t, func(c net.Conn) {
+		if _, err := readRecord(c); err != nil {
+			return
+		}
+		time.Sleep(600 * time.Millisecond)
+		_, _ = c.Write(r4ServerHello)
+		_, _ = io.Copy(io.Discard, c)
+	})
+	_, addr, _ := obsFor(t, srv, func(o *Options) { o.FirstByte = 400 * time.Millisecond })
+	c, err := r4Dial(t, addr, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = c.Write(r4Hello("slow.test", 600))
+	if _, err := readRecord(c); err != nil {
+		t.Fatalf("given up before the server's answer: %v", err)
+	}
+}
+
+// On a slow line an engine's answer comes first. A fatal alert there is about
+// what the engine made of the ClientHello (some servers take none that is
+// split): it must not end a connection the real path is about to open, nor send
+// it on through the tunnel. Where the real path stays silent the alert is passed
+// on: that event is what has the daemon look at the site. After a warning the
+// handshake goes on, so nothing waits.
+func TestAnEnginesAlertWaitsForTheRealPath(t *testing.T) {
+	split, err := fakenet.NewSplitEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(split.Close)
+	fatal := []byte{0x15, 3, 3, 0, 2, 2, 50}
+	warning := append([]byte{0x15, 3, 3, 0, 2, 1, 112}, r4ServerHello...)
+	for _, tc := range []struct {
+		name         string
+		split, whole []byte // the server's answer to a ClientHello in pieces, and to a whole one
+		firstByte    time.Duration
+		want         []byte
+		outcome      Outcome
+		engine       string
+	}{
+		{"the real path is slow", fatal, r4ServerHello, 2 * time.Second, r4ServerHello, Direct, ""},
+		{"the real path is silent", fatal, nil, 500 * time.Millisecond, fatal, Fallback, "split"},
+		{"a warning", warning, nil, 2 * time.Second, warning, Fallback, "split"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := rawServer(t, func(c net.Conn) {
+				if n, _ := c.Read(make([]byte, 4096)); n == 1 {
+					_, _ = c.Write(tc.split)
+				} else if tc.whole != nil {
+					time.Sleep(400 * time.Millisecond)
+					_, _ = c.Write(tc.whole)
+				}
+				_, _ = io.Copy(io.Discard, c)
+			})
+			tunnel, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
 			}
-			o.Hedge = 200 * time.Millisecond
-			o.FirstByte = 1500 * time.Millisecond // production: 15 s
-			o.EscalateOnSilence = esc
+			r4Engine(t, tunnel, echoTLS(t))
+			_, addr, evs := obsFor(t, srv, func(o *Options) {
+				o.FirstByte = tc.firstByte
+				o.EscalateOnSilence = false // the default
+				o.Engines = func() []Engine {
+					return []Engine{{Name: "split", Addr: split.Addr()}, {Name: "warp", Addr: tunnel.Addr().String(), Tunnel: true}}
+				}
+			})
+			c, err := r4Dial(t, addr, srv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = c.Write(r4Hello("slow.test", 600))
+			b := make([]byte, len(tc.want))
+			if n, err := io.ReadFull(c, b); err != nil || !bytes.Equal(b, tc.want) {
+				t.Fatalf("the program got % x, %v", b[:n], err)
+			}
+			if e := <-evs; e.Outcome != tc.outcome || e.Engine != tc.engine {
+				t.Fatalf("event %+v", e)
+			}
 		})
-		c, err := r4Dial(t, addr, silent)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t0 := time.Now()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		c.Write(r4Hello("dropped.test", 600))
-		b := make([]byte, 16)
-		n, err := c.Read(b)
-		c.Close()
-		ev := "none"
-		select {
-		case e := <-evs:
-			ev = fmt.Sprintf("%s %s", e.Outcome, e.Engine)
-		case <-time.After(200 * time.Millisecond):
-		}
-		t.Logf("escalate_on_silence=%v: client got %d bytes (%v) after %v; event %s; stats %+v", esc, n, err, time.Since(t0).Round(10*time.Millisecond), ev, o.Stats())
 	}
 }

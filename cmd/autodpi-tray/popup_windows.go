@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +48,8 @@ type popup struct {
 	url      string
 	hiddenAt time.Time
 	window   bool // an ordinary window (the setup), not the tray's popover
+	clear    bool // the tray's window with the glass look (glass)
+	dark     bool // the theme it was made in
 	icons    []windows.Handle
 }
 
@@ -56,6 +61,8 @@ func runPopup(url string, window bool) int {
 	}
 	pop.url = url
 	pop.window = window
+	pop.clear = !window && canGlass() && !loadSettings().Opaque
+	pop.dark = appsUseDarkTheme()
 	if !pop.create() {
 		return 1
 	}
@@ -89,8 +96,14 @@ func (p *popup) create() bool {
 		Cursor:    windows.Handle(cursor),
 		ClassName: utf16(p.class()),
 	}
-	if p.window {
+	if p.window || p.clear { // a framed window has Windows' own shadow
 		wc.Style = 0
+	}
+	if p.clear {
+		// The glass shows only where the window itself is painted black (alpha
+		// 0); without a brush it is whatever was in the memory.
+		black, _, _ := pGetStockObject.Call(blackBrush)
+		wc.Background = windows.Handle(black)
 	}
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	if r, _, _ := pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
@@ -99,6 +112,10 @@ func (p *popup) create() bool {
 	exStyle, style, title := uintptr(wsExToolWindow|wsExTopmost), uintptr(wsPopup), "AutoDPI"
 	if p.window {
 		exStyle, style, title = wsExAppWindow, wsOverlapped|wsCaption|wsSysMenu|wsMinimizeBox, i18n.T("AutoDPI Kurulum", "AutoDPI Setup")
+	} else if p.clear {
+		// Windows draws the glass only behind a window that has a frame. The
+		// frame itself is taken away again (wmNCCalcSize).
+		style |= wsCaption
 	}
 	h, _, _ := pCreateWindowEx.Call(exStyle, uintptr(unsafe.Pointer(utf16(p.class()))),
 		uintptr(unsafe.Pointer(utf16(title))), style, 0, 0, popupWidth, popupHeight, 0, 0, uintptr(inst), 0)
@@ -109,9 +126,8 @@ func (p *popup) create() bool {
 	if pDwmSetWindowAttr.Find() == nil {
 		pref := uint32(dwmRound)
 		_, _, _ = pDwmSetWindowAttr.Call(h, dwmCornerPrf, uintptr(unsafe.Pointer(&pref)), 4)
-		if p.window && appsUseDarkTheme() {
-			on := uint32(1)
-			_, _, _ = pDwmSetWindowAttr.Call(h, dwmDarkMode, uintptr(unsafe.Pointer(&on)), 4)
+		if p.window {
+			p.darkFrame()
 		}
 	}
 	if p.window {
@@ -123,9 +139,9 @@ func (p *popup) create() bool {
 	if dir, err := os.UserCacheDir(); err == nil { // %LOCALAPPDATA%: the install directory is not the user's
 		web.DataPath = filepath.Join(dir, "AutoDPI", "WebView2")
 	}
-	if !web.Embed(h) {
+	if !embed(web, h) {
 		// No WebView2 runtime: the full panel in the browser is the next best thing.
-		openURL(strings.Replace(p.url, "/mini?", "/?", 1))
+		openURL(fullPanel(p.url))
 		return false
 	}
 	if s, err := web.GetSettings(); err == nil {
@@ -136,20 +152,57 @@ func (p *popup) create() bool {
 		_ = s.PutAreBrowserAcceleratorKeysEnabled(false) // no Ctrl+P, F5 or Ctrl+F in a popup
 	}
 	// The page's own background (mini.css) while it loads, so the window does
-	// not flash white in the dark theme.
+	// not flash white in the dark theme. None on glass.
+	page := p.url
 	if c := web.GetController(); c != nil {
 		if c2 := c.GetICoreWebView2Controller2(); c2 != nil {
 			bg := edge.COREWEBVIEW2_COLOR{A: 255, R: 0xf5, G: 0xf5, B: 0xf7}
 			if appsUseDarkTheme() {
 				bg = edge.COREWEBVIEW2_COLOR{A: 255, R: 0x20, G: 0x21, B: 0x24}
 			}
-			_ = c2.PutDefaultBackgroundColor(bg)
+			if p.clear && p.glass() {
+				// Its error says nothing: the library returns GetLastError, which
+				// a call that went through may leave set.
+				_ = c2.PutDefaultBackgroundColor(edge.COREWEBVIEW2_COLOR{})
+				page += "#glass" // mini.css
+			} else {
+				_ = c2.PutDefaultBackgroundColor(bg)
+			}
 		}
 	}
 	p.web = web
 	web.Resize()
-	web.Navigate(p.url)
+	web.Navigate(page)
 	return true
+}
+
+// canGlass reports whether this Windows can draw glass: 11 22H2 and later.
+func canGlass() bool { return windows.RtlGetVersion().BuildNumber >= 22621 }
+
+// glass has Windows draw its blurred desktop behind the window, as macOS does
+// behind the menu bar's popover, and reports whether it does. Where
+// transparency is switched off in Windows it draws a plain color.
+func (p *popup) glass() bool {
+	if pDwmSetWindowAttr.Find() != nil || pDwmExtendFrame.Find() != nil {
+		return false
+	}
+	all := [4]int32{-1, -1, -1, -1} // MARGINS: the whole window
+	if r, _, _ := pDwmExtendFrame.Call(uintptr(p.hwnd), uintptr(unsafe.Pointer(&all))); int32(r) < 0 {
+		return false
+	}
+	p.darkFrame()
+	kind := uint32(dwmAcrylic)
+	r, _, _ := pDwmSetWindowAttr.Call(uintptr(p.hwnd), dwmBackdrop, uintptr(unsafe.Pointer(&kind)), 4)
+	return int32(r) >= 0
+}
+
+// darkFrame gives what Windows draws of the window the theme of the page.
+func (p *popup) darkFrame() {
+	var on uint32
+	if appsUseDarkTheme() {
+		on = 1
+	}
+	_, _, _ = pDwmSetWindowAttr.Call(uintptr(p.hwnd), dwmDarkMode, uintptr(unsafe.Pointer(&on)), 4)
 }
 
 // place puts the window next to the notification area: at the cursor (the
@@ -225,7 +278,9 @@ func (p *popup) place() {
 	}
 	x = max(work.Left+margin, min(x, work.Right-w-margin))
 	y = max(work.Top+margin, min(y, work.Bottom-h-margin))
-	_, _, _ = pSetWindowPos.Call(uintptr(p.hwnd), hwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoActive)
+	// swpFrameChanged: the glass has the frame taken away (wmNCCalcSize), and
+	// Windows asks about it again only when told to, or when the size changes.
+	_, _, _ = pSetWindowPos.Call(uintptr(p.hwnd), hwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoActive|swpFrameChanged)
 }
 
 func (p *popup) visible() bool {
@@ -303,7 +358,10 @@ func popupProc(hwnd, m, wp, lp uintptr) uintptr {
 		}
 		return 0
 	case wmDPIChanged:
-		if p.window {
+		if !p.window {
+			// place sized it with the scale of the screen it came from.
+			p.place()
+		} else {
 			// Moved to a screen with another scale (also right at the start,
 			// from the primary screen to the one with the cursor): Windows
 			// suggests the size that keeps the page the same.
@@ -313,6 +371,23 @@ func popupProc(hwnd, m, wp, lp uintptr) uintptr {
 		}
 		if p.web != nil {
 			p.web.Resize()
+		}
+	case wmNCCalcSize:
+		if p.clear {
+			return 0 // the page gets the whole window: no title bar, no border
+		}
+	case wmSettingChange:
+		// What Windows draws (the glass, the setup's title bar) does not follow
+		// the theme by itself: light text stayed on light glass. A hidden
+		// window is only kept for the next click, which makes a new one.
+		if dark := appsUseDarkTheme(); dark != p.dark {
+			p.dark = dark
+			if p.window || p.visible() {
+				p.darkFrame()
+			} else {
+				_, _, _ = pDestroyWindow.Call(hwnd)
+				return 0
+			}
 		}
 	case wmSize:
 		if p.web != nil {
@@ -393,4 +468,38 @@ func appsUseDarkTheme() bool {
 // openURL hands url to the default browser.
 func openURL(url string) {
 	_ = windows.ShellExecute(0, utf16("open"), utf16(url), nil, nil, swShow)
+}
+
+// fullPanel is the settings page for the compact page's URL.
+func fullPanel(mini string) string { return strings.Replace(mini, "/mini?", "/?", 1) }
+
+// exitNoWebView is the popup's exit code when WebView2 is installed but
+// failed once it had started (it could not create its browser process or
+// its control). The tray opens the panel in the browser on it. Not 1: that
+// is also what a killed popup ends with (the tray's own kills, install and
+// removal), and a browser must not open for those.
+const exitNoWebView = 3
+
+// embed is web.Embed that ends the process with exitNoWebView. The library
+// takes WebView2's error for success, goes on without the object and panics.
+func embed(web *edge.Chromium, h uintptr) bool {
+	log.SetOutput(webViewFailed{os.Stderr})
+	defer log.SetOutput(os.Stderr)
+	defer func() {
+		if recover() != nil {
+			os.Exit(exitNoWebView)
+		}
+	}()
+	return web.Embed(h)
+}
+
+// webViewFailed catches go-webview2's log.Fatalf for the same failures, before
+// it exits with 1. Any other line passes through.
+type webViewFailed struct{ io.Writer }
+
+func (w webViewFailed) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("Creating environment failed")) || bytes.Contains(b, []byte("Creating controller failed")) {
+		os.Exit(exitNoWebView)
+	}
+	return w.Writer.Write(b)
 }

@@ -139,9 +139,6 @@ func EnsureLoginAgent(p paths.Set) {
 	}
 	if _, err := os.Stat(agentPath); err != nil {
 		installAgent()
-		if p.Support != "" && os.Geteuid() == 0 {
-			_ = os.WriteFile(filepath.Join(p.Support, ".login-agent"), nil, 0o644) // see EnsureLoginAgent
-		}
 	}
 	_ = os.WriteFile(mark, nil, 0o644)
 }
@@ -283,7 +280,8 @@ func restartApp(uid int, user string) {
 	_ = runApp("/bin/launchctl", "asuser", strconv.Itoa(uid), "/usr/bin/sudo", "-u", user, "/usr/bin/open", update.AppPath, "--args", "--takeover")
 }
 
-// Describe returns the job's state, "" when it is not installed.
+// Describe returns the job's state, "" when it is not loaded: not installed,
+// or taken out of launchd by the emergency brake (see Installed).
 func Describe() string {
 	jp := launchd.Print()
 	if jp == "" {
@@ -293,6 +291,13 @@ func Describe() string {
 		return stateText(st)
 	}
 	return i18n.T("yüklü", "loaded")
+}
+
+// Installed reports whether the service is installed, loaded or not (the menu
+// bar app's serviceInstalled).
+func Installed() bool {
+	_, err := os.Stat(paths.Plist)
+	return err == nil
 }
 
 // jobState picks the job's own state ("running") out of `launchctl print`:
@@ -322,12 +327,16 @@ func Run(ctx context.Context, body func(context.Context) error) error { return b
 // directory. The learned list stays for a later install, as on Windows.
 // With AutoDPI installed meanwhile nothing is touched.
 func AfterTrial(p paths.Set) {
-	if Describe() != "" {
+	// Installed and not loaded (after the emergency brake) is installed too:
+	// in its folder these are the service's own files, a waiting update's
+	// record among them.
+	if Describe() != "" || p.System && Installed() {
 		return
 	}
 	_ = os.RemoveAll(p.Bin)
 	_ = os.RemoveAll(p.Run)
-	_ = os.Remove(p.Support) // only when nothing else is in it
+	_ = os.Remove(filepath.Join(p.Support, "update.json")) // the trial's update check; an install makes its own
+	_ = os.Remove(p.Support)                               // only when nothing else is in it
 }
 
 // IsRestart is Windows': launchd restarts the job itself after the exit.

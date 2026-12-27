@@ -27,12 +27,15 @@ type fakeNet struct {
 	dns     map[string][]string
 	sets    int
 	flushes int
+	where   string // the network location
 }
 
 func (f *fakeNet) run(args ...string) (string, error) {
 	switch args[0] {
 	case "-listnetworkserviceorder":
 		return serviceOrder, nil
+	case "-getcurrentlocation":
+		return f.where + "\n", nil
 	case "-getdnsservers":
 		if l := f.dns[args[1]]; len(l) > 0 {
 			return strings.Join(l, "\n") + "\n", nil
@@ -128,8 +131,25 @@ func TestUserChangeWhileHeldIsReapplied(t *testing.T) {
 		t.Fatalf("capture not reapplied: %v", f.dns)
 	}
 	_ = m.Release()
-	if _, set := f.dns["Wi-Fi"]; set {
-		t.Fatalf("original (DHCP) setting lost: %v", f.dns)
+	if got := f.dns["Wi-Fi"]; !slices.Equal(got, []string{"8.8.8.8"}) {
+		t.Fatalf("what the user set meanwhile is lost: %v", f.dns)
+	}
+}
+
+// Only a resolver that is reached around the TUN counts as moved.
+func TestMoved(t *testing.T) {
+	for conf, want := range map[string]bool{
+		"# comment\nnameserver 1.1.1.1\n":          false,
+		"nameserver 8.8.8.8\nnameserver 8.8.4.4\n": false,
+		"search lan\n":                                 false, // no network at all
+		"nameserver 192.168.1.1\n":                     true,
+		"nameserver 1.1.1.1\nnameserver fe80::1%en0\n": true,
+		"nameserver 127.0.0.1\n":                       true,
+	} {
+		m := &Manager{Resolv: func() ([]byte, error) { return []byte(conf), nil }}
+		if got := m.Moved(); got != want {
+			t.Errorf("%q: moved = %v", conf, got)
+		}
 	}
 }
 

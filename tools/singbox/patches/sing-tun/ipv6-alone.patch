@@ -1,0 +1,40 @@
+AutoDPI's change to sing-tun, the library sing-box makes its TUN with: IPv6 the
+TUN does not carry is left alone on Windows, as it is on macOS.
+
+With strict_route and a TUN without an IPv6 address sing-tun has Windows refuse
+every IPv6 connection of every other program, so that none goes around the TUN.
+AutoDPI hides nothing: it leaves IPv6 out only where the network does not carry
+it, or not yet. The refusal took in
+- ::1, this computer itself: a program that opens "localhost" got "access
+  denied" for as long as the capture was up (measured 2026-12-23, Windows 11:
+  6 of 6 refused with the TUN, 6 of 6 opened without it);
+- the service's own look at whether IPv6 works by now: refused as well, it
+  always said no, and IPv6 whose address came a few seconds after IPv4's
+  stayed off for every program.
+
+DNS over IPv6 past the TUN stays refused: that is a filter of its own ("block
+ipv6 dns").
+
+Applied by scripts/build-singbox.sh to the vendored source.
+
+--- a/tun_windows.go
++++ b/tun_windows.go
+@@ -337,18 +337,6 @@
+ 				if err != nil {
+ 					return os.NewSyscallError("FwpmFilterAdd0", err)
+ 				}
+-			}
+-
+-			blockFilter := winsys.FWPM_FILTER0{}
+-			blockFilter.DisplayData = winsys.CreateDisplayData(TunnelType, "block ipv6")
+-			blockFilter.SubLayerKey = subLayerKey
+-			blockFilter.LayerKey = winsys.FWPM_LAYER_ALE_AUTH_CONNECT_V6
+-			blockFilter.Action.Type = winsys.FWP_ACTION_BLOCK
+-			blockFilter.Weight.Type = winsys.FWP_UINT8
+-			blockFilter.Weight.Value = uintptr(12)
+-			err = winsys.FwpmFilterAdd0(engine, &blockFilter, 0, &filterId)
+-			if err != nil {
+-				return os.NewSyscallError("FwpmFilterAdd0", err)
+ 			}
+ 		}
+ 

@@ -27,13 +27,13 @@ func Normalize(s string) (string, bool) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.TrimPrefix(s, "*.")
 	s = strings.TrimSuffix(s, ".")
-	if s == "" || len(s) > 253 || !strings.Contains(s, ".") {
+	if len(s) > 253 || !strings.Contains(s, ".") {
 		return "", false
 	}
 	if _, err := netip.ParseAddr(s); err == nil {
 		return "", false
 	}
-	for _, l := range strings.Split(s, ".") {
+	for l := range strings.SplitSeq(s, ".") {
 		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
 			return "", false
 		}
@@ -69,5 +69,6 @@ func Registrable(host string) (string, bool) {
 // Covers reports whether suffix matches host the way sing-box's domain_suffix
 // does: the host itself or any subdomain of it.
 func Covers(suffix, host string) bool {
-	return host == suffix || strings.HasSuffix(host, "."+suffix)
+	n := len(host) - len(suffix) // where suffix starts in host
+	return host == suffix || n > 0 && host[n-1] == '.' && host[n:] == suffix
 }

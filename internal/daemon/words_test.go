@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -35,17 +36,25 @@ func TestStatesAndEventsInTurkish(t *testing.T) {
 		"network IPv6 changed (true), restarting capture":    "ağda IPv6 açıldı, yakalama yeniden başlatılıyor",
 		"network IPv6 changed (false), restarting capture":   "ağda IPv6 kapandı, yakalama yeniden başlatılıyor",
 		"TUN on, IPv4 only · network AS15897 VodafoneTurkey": "TUN açık, yalnızca IPv4 · ağ AS15897 VodafoneTurkey",
-		"TUN off": "TUN kapalı",
-		"system resolver -> 1.1.1.1, answered by DoH": "sistem DNS'i → 1.1.1.1, yanıtlar DoH ile",
+		"TUN off":             "TUN kapalı",
+		"en0 via 192.168.1.1": "en0, ağ geçidi 192.168.1.1",
+		"TUN on, IPv4 only · network en0 via 192.168.1.1": "TUN açık, yalnızca IPv4 · ağ en0, ağ geçidi 192.168.1.1",
+		"system resolver -> 1.1.1.1, answered by DoH":     "sistem DNS'i → 1.1.1.1, yanıtlar DoH ile",
 		"engine tlsrec":                                   "motor: tlsrec",
 		"real path works again":                           "doğrudan yol yeniden çalışıyor",
+		"tlsrec opens it and comes before tlsspoof":       "tlsrec açıyor ve sırada tlsspoof motorundan önce",
 		"ciadpi no longer opens it, now tlsspoof":         "ciadpi artık açmıyor, şimdi tlsspoof",
 		"tlsrec opens it only with TLS 1.3, now tlsspoof": "tlsrec yalnızca TLS 1.3 ile açıyor, şimdi tlsspoof",
 		"3 auto entries removed (all networks: true)":     "3 otomatik kayıt silindi (bütün ağlarda)",
 		"updated from 0.1.1":                              "0.1.1 sürümünden güncellendi",
 		"rolled back to 0.1.1":                            "0.1.1 sürümüne geri dönüldü",
 		"install failed: no space left on device":         "kurulamadı: no space left on device",
-		"installing, restarting":                          "kuruluyor, yeniden başlatılıyor",
+		"download failed: unexpected EOF":                 "indirilemedi: bağlantı yarıda koptu; yeniden deneyin",
+		"download failed: read tcp 192.0.2.7:51000->192.0.2.9:443: read: connection reset by peer": "indirilemedi: bağlantı yarıda koptu; yeniden deneyin",
+		"write /Library/Application Support/AutoDPI/update/a.zip: no space left on device":         "disk dolu",
+		`write C:\ProgramData\AutoDPI\update\a.zip: There is not enough space on the disk.`:        "disk dolu",
+		"autodpi-macos-arm64-1.0.1.zip: no answer for 1m0s":                                        "autodpi-macos-arm64-1.0.1.zip: 1m0s boyunca yanıt gelmedi",
+		"installing, restarting": "kuruluyor, yeniden başlatılıyor",
 
 		"via tlsrec, direct reset 7608ms, tlsrec ok 587ms":                                "tlsrec ile açıldı; doğrudan kesildi 7608ms, tlsrec açtı 587ms",
 		"via tlsspoof, direct reset 7549ms, tlsrec closed 7227ms, tlsspoof ok 1175ms":     "tlsspoof ile açıldı; doğrudan kesildi 7549ms, tlsrec kapandı 7227ms, tlsspoof açtı 1175ms",
@@ -88,25 +97,13 @@ func TestEveryStateTextHasATurkishOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := regexp.MustCompile(`(?m)setState\(State\w+, (.*)\)$`)
-	lit := regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
 	n := 0
 	for _, m := range call.FindAllStringSubmatch(string(src), -1) {
 		arg := m[1]
 		if arg == `""` || arg == "detail" {
 			continue
 		}
-		// Build a sample of the text: literals as written, anything computed
-		// as a placeholder word, a %s as one too.
-		sample := lit.ReplaceAllStringFunc(arg, func(s string) string { return "\x00" + s[1:len(s)-1] + "\x00" })
-		var b strings.Builder
-		for i, part := range strings.Split(sample, "\x00") {
-			if i%2 == 1 {
-				b.WriteString(strings.ReplaceAll(part, "%s", "X1s"))
-			} else if strings.Contains(part, "+") && strings.Trim(part, " +") != "" {
-				b.WriteString("X1s")
-			}
-		}
-		text := b.String()
+		text := sampleText(arg)
 		if text == "" {
 			continue
 		}
@@ -115,7 +112,67 @@ func TestEveryStateTextHasATurkishOne(t *testing.T) {
 			t.Errorf("no Turkish text for the state detail %q (from %s)", text, strings.TrimSpace(m[0]))
 		}
 	}
+	// What stands before the common ending is translated too.
+	for _, why := range []string{"sing-box does not start: exit status 1", "sing-box stopped by itself"} {
+		if got := worded(why+"; capture released, retry in 30s", true); strings.HasPrefix(got, "sing-box") {
+			t.Errorf("half in English: %q", got)
+		}
+	}
 	if n < 12 {
 		t.Fatalf("only %d state texts found: the pattern no longer matches the source", n)
+	}
+}
+
+var literal = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+
+// sampleText is a text as the expression arg builds it: literals as written,
+// anything computed as a placeholder.
+func sampleText(arg string) string {
+	arg = literal.ReplaceAllStringFunc(arg, func(s string) string { return "\x00" + s[1:len(s)-1] + "\x00" })
+	var b strings.Builder
+	for i, part := range strings.Split(arg, "\x00") {
+		if i%2 == 1 {
+			b.WriteString(strings.NewReplacer("%s", "X1s", "%d", "7", "%v", "true").Replace(part))
+		} else if strings.Contains(part, "+") && strings.Trim(part, " +") != "" {
+			b.WriteString("X1s")
+		}
+	}
+	return b.String()
+}
+
+// The same for the events: the WARP ones went out in English, under a kind the
+// apps had no name for.
+func TestEveryEventHasATurkishTextAndAName(t *testing.T) {
+	read := func(p string) string {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	js, swift := read("../ui/web/common.js"), read("../../macos-app/Sources/Views.swift")
+	files, _ := filepath.Glob("*.go")
+	call := regexp.MustCompile(`d\.note\("([a-z-]+)", ("[^"]*"|[^,]+), (.*)$`)
+	n := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		for _, line := range strings.Split(read(f), "\n") {
+			m := call.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			n++
+			if !regexp.MustCompile(`(?m)^  "?`+m[1]+`"?: \[`).MatchString(js) || !strings.Contains(swift, `case "`+m[1]+`": return .init(symbol`) {
+				t.Errorf("the apps have no name for the event %q", m[1])
+			}
+			if text := sampleText(m[3]); text != "" && worded(text, true) == text {
+				t.Errorf("no Turkish text for the event %q (from %s)", text, strings.TrimSpace(line))
+			}
+		}
+	}
+	if n < 20 {
+		t.Fatalf("only %d events found: the pattern no longer matches the source", n)
 	}
 }

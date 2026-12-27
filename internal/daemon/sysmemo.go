@@ -34,25 +34,6 @@ func (m *memo[T]) get() T {
 	return v
 }
 
-type routeRes struct {
-	iface, gateway string
-	err            error
-}
-
-type routeMemo struct{ m memo[routeRes] }
-
-func newRouteCache() *routeMemo {
-	return &routeMemo{memo[routeRes]{fn: func() routeRes {
-		i, g, err := netx.DefaultRoute()
-		return routeRes{i, g, err}
-	}}}
-}
-
-func (r *routeMemo) get() (string, string, error) {
-	v := r.m.get()
-	return v.iface, v.gateway, v.err
-}
-
 type foreignRes struct {
 	iface string
 	found bool
@@ -60,9 +41,9 @@ type foreignRes struct {
 
 type foreignMemo struct{ m memo[foreignRes] }
 
-func newForeignCache() *foreignMemo {
+func newForeignCache(own func() string) *foreignMemo {
 	return &foreignMemo{memo[foreignRes]{fn: func() foreignRes {
-		i, f := netx.ForeignTunnel(singbox.TunIP)
+		i, f := netx.ForeignTunnel(own())
 		return foreignRes{i, f}
 	}}}
 }
@@ -70,4 +51,18 @@ func newForeignCache() *foreignMemo {
 func (f *foreignMemo) get() (string, bool) {
 	v := f.m.get()
 	return v.iface, v.found
+}
+
+// ownTun is the address our TUN is told from others by, or "" while we have
+// none: sing-box's documentation uses the same address, and so do VPN programs
+// built on it, which then looked like our own TUN and were never waited for.
+// One that was just closed can still be listed for a moment.
+func (d *Daemon) ownTun() string {
+	d.mu.Lock()
+	stopped := d.sbStopped
+	d.mu.Unlock()
+	if d.running() || time.Since(stopped) < 5*time.Second {
+		return singbox.TunIP
+	}
+	return ""
 }

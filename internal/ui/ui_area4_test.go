@@ -344,7 +344,7 @@ func TestArea4_MergeConfigEdges(t *testing.T) {
 		"engine space":    func(s *Settings) { s.Engines = []string{" tlsrec"} },
 		"engine empty":    func(s *Settings) { s.Engines = []string{""} },
 		"all five dup":    func(s *Settings) { s.Engines = []string{"tlsrec", "ciadpi", "tlsrec"} },
-		"warp no profile": func(s *Settings) { s.Engines = []string{"tlsrec", "warp"} },
+		"warp, port zero": func(s *Settings) { s.Engines = []string{"tlsrec", "warp"} },
 	}
 	os.Remove(p)
 	for name, mut := range bad {
@@ -385,7 +385,7 @@ func TestArea4_SpoofSNIValuesSingBoxCheck(t *testing.T) {
 		}
 		cfg, err := singbox.Build(singbox.Options{
 			Engines:      []singbox.Engine{{Name: "tlsspoof", Kind: singbox.TLSSpoof, Port: 21085}},
-			ObserverPort: 21082, RuleDir: rd, Tun: true, IPv4Only: true, SpoofSNI: sni,
+			ObserverPort: 21082, RuleDir: rd, Tun: true, SpoofSNI: sni,
 		})
 		if err != nil {
 			t.Errorf("sni %q: build: %v", sni, err)
@@ -477,7 +477,7 @@ func TestArea4_AdminScriptQuotingRealOsascript(t *testing.T) {
 		}
 		script := AdminScript(src, dst)
 		// drop the privilege parts, keep the quoting layers under test
-		script = strings.Replace(script, "/usr/bin/install -m 644 -o root -g wheel ", "/usr/bin/install -m 644 ", 1)
+		script = strings.Replace(script, "/usr/bin/install -S -m 644 -o root -g wheel ", "/usr/bin/install -S -m 644 ", 1)
 		script = regexp.MustCompile(` with administrator privileges with prompt "[^"]*"$`).ReplaceAllString(script, "")
 		cmd := exec.Command("/usr/bin/osascript", "-e", script)
 		var stderr bytes.Buffer

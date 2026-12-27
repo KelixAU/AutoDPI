@@ -1,10 +1,7 @@
 :root {
   color-scheme: light dark;
-  --bg: #f3f4f7; --fg: #15171c; --card: #ffffff; --card2: #f7f8fa; --line: #e2e5ea; --line2: #cfd4dc;
-  --muted: #667085; --muted3: #9aa1ad; --acc: #2563eb; --acc-fg: #fff; --acc-soft: #e8efff;
-  --ok: #15803d; --ok-soft: #e3f6ea; --bad: #c62828; --bad-soft: #fde8e8;
-  --warn: #b45309; --warn-soft: #fdf1dc; --info: #0e7490; --info-soft: #dff4f8;
-  --vio: #6d28d9; --vio-soft: #efe8fd; --idle: #667085; --idle-soft: #eceff3;
+  --bg: #f3f4f7; --fg: #15171c; --card: #ffffff; --line2: #cfd4dc;
+  --muted: #667085; --muted3: #9aa1ad; --acc: #2563eb; --acc-soft: #e8efff;
   /* state colors: the AppState colors of the macOS app, the menu bar and tray icons */
   --st-active: #30c759; --st-starting: #408cfa; --st-standby: #fab01a; --st-idle: #8c94a8; --st-error: #f24545;
   /* the system colors the macOS app draws journal kinds with */
@@ -13,15 +10,12 @@
   --ko: var(--card);
   --sc: var(--st-idle); /* the current state's color; .st-* on an ancestor sets it */
   --shadow: 0 1px 2px rgba(16,24,40,.04), 0 1px 3px rgba(16,24,40,.05);
-  --r: 12px; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0e1013; --fg: #eceef2; --card: #171a1f; --card2: #1d2127; --line: #292e36; --line2: #3a4049;
-    --muted: #9099a6; --muted3: #6b7380; --acc: #5b92ff; --acc-fg: #0b1220; --acc-soft: #1b2a47;
-    --ok: #4ade80; --ok-soft: #12301f; --bad: #ff7b7b; --bad-soft: #3a1717;
-    --warn: #fbbf24; --warn-soft: #3a2c10; --info: #38bdf8; --info-soft: #0f2d3a;
-    --vio: #a78bfa; --vio-soft: #2a2145; --idle: #9099a6; --idle-soft: #232830;
+    --bg: #0e1013; --fg: #eceef2; --card: #171a1f; --line2: #3a4049;
+    --muted: #9099a6; --muted3: #6b7380; --acc: #5b92ff; --acc-soft: #1b2a47;
     --c-red: #ff453a; --c-green: #30d158; --c-blue: #409cff; --c-orange: #ff9f0a; --c-teal: #40c8e0;
     --c-indigo: #7d7aff; --c-purple: #bf5af2; --c-mint: #63e6e2; --c-gray: #98989d;
     --shadow: 0 1px 2px rgba(0,0,0,.4);
@@ -53,7 +47,7 @@ svg { fill: currentColor; } /* the sprite's glyphs take the color of their eleme
 /* controls */
 button, input, select { font: inherit; color: inherit; }
 input:not([type=checkbox]), select { background: var(--card); border: 1px solid var(--line2); border-radius: 9px; padding: 6px 10px; min-height: 34px; max-width: 100%; }
-input:focus-visible, select:focus-visible, button:focus-visible, .switch input:focus-visible + .track { outline: 2px solid var(--acc); outline-offset: 1px; }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
 input::placeholder { color: var(--muted); }
 
 /* ===== The settings page (index.html). Everything above is shared with the
@@ -99,7 +93,6 @@ body.page {
 .page .btn.sm { min-height: 27px; padding: 2px 10px; font-size: 12.5px; border-radius: 7px; }
 .page .btn.icon { width: 28px; min-height: 28px; padding: 0; background: transparent; border-color: transparent; color: var(--muted); }
 .page .btn.icon:hover:not(:disabled) { background: var(--fill2); color: var(--fg); }
-.page .btn.icon.del:hover:not(:disabled) { color: var(--c-red); }
 .page .btn:disabled { opacity: .4; cursor: default; }
 .pill { display: inline-flex; align-items: center; gap: 7px; padding: 8px 16px; border-radius: 99px; font-size: 13.5px; font-weight: 600; background: var(--fill2); color: var(--fg); border: 0; cursor: pointer; white-space: nowrap; transition: background .12s; }
 .pill:hover:not(:disabled) { background: color-mix(in srgb, var(--fg) 14%, transparent); }
@@ -285,8 +278,11 @@ body.page {
 .engines .n { width: 21px; height: 21px; border-radius: 50%; background: var(--fill2); color: var(--muted); font-size: 11.5px; font-weight: 700; display: grid; place-items: center; flex: none; margin-right: 4px; }
 .engines li:first-child .n { background: var(--acc-soft); color: var(--acc); }
 .engines .e { flex: 1; font-family: var(--mono); font-size: 13.5px; }
-.engines .empty-note { background: none; color: var(--c-orange); font-size: 13px; padding-left: 2px; }
-.engadd { margin-top: 10px; }
+.engines li.off .n, .engines li.off .e { opacity: .5; }
+.engines li.off:first-child .n { background: var(--fill2); color: var(--muted); }
+.engines .cap { color: var(--muted); font-size: 12px; padding: 5px 8px; }
+.engsw { position: relative; display: flex; align-items: center; padding: 4px 5px; cursor: pointer; }
+.engsw .sw-in:disabled + .track { opacity: .5; cursor: default; }
 .fgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .fgrid .field { display: flex; flex-direction: column; min-width: 0; }
 .ftitle { font-size: 13px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
@@ -333,6 +329,7 @@ body.page {
 .lrow .k { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; min-width: 0; }
 .lrow .k svg { width: 16px; height: 16px; }
 .lrow .subj { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peek { cursor: pointer; }
 .lrow .det { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 
 /* toast: replaces the banner under the header */

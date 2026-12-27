@@ -181,11 +181,11 @@ func (s *Server) showState(w http.ResponseWriter, r *http.Request) {
 	s.forward(w, ipc.Request{Cmd: "maint", Action: "show-state", State: in.State}, 10*time.Second)
 }
 
-// menuBar switches one of the macOS menu bar icon's looks:
-// {"name": "color"|"text", "on": true}. The answer is what the app now holds.
-func (s *Server) menuBar(w http.ResponseWriter, r *http.Request) {
-	if s.MenuBar == nil || s.SetMenuBar == nil {
-		writeErr(w, http.StatusNotFound, errors.New(i18n.T("bu ayar yalnızca macOS'ta var", "this setting is on macOS only")))
+// look switches one of the app's looks: {"name": "color", "on": true}. The
+// answer is what the app now holds.
+func (s *Server) look(w http.ResponseWriter, r *http.Request) {
+	if s.Looks == nil || s.SetLook == nil {
+		writeErr(w, http.StatusNotFound, errors.New(i18n.T("bu ayar burada yok", "there is no such setting here")))
 		return
 	}
 	var in struct {
@@ -195,15 +195,15 @@ func (s *Server) menuBar(w http.ResponseWriter, r *http.Request) {
 	if !readBody(w, r, &in) {
 		return
 	}
-	if _, ok := s.MenuBar()[in.Name]; !ok {
-		writeErr(w, http.StatusBadRequest, errors.New(i18n.T("bilinmeyen simge ayarı: ", "unknown icon setting: ")+in.Name))
+	if _, ok := s.Looks()[in.Name]; !ok {
+		writeErr(w, http.StatusBadRequest, errors.New(i18n.T("bilinmeyen görünüm ayarı: ", "unknown look: ")+in.Name))
 		return
 	}
-	if err := s.SetMenuBar(in.Name, in.On); err != nil {
+	if err := s.SetLook(in.Name, in.On); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.MenuBar())
+	writeJSON(w, http.StatusOK, s.Looks())
 }
 
 // stopConflict stops them, then says what still runs.
@@ -292,21 +292,10 @@ func settingsOf(c config.Config) Settings {
 	return Settings{c.Engines, c.SpoofSNI, c.DNSTakeover, c.BlockQUIC, c.EscalateOnSilence, c.LocalDomains, c.RetestHours, c.HedgeMS, c.Language, c.UpdateCheckHours, c.DirectDomains, c.DoHServers}
 }
 
-// KnownEngines is the list the engine-order editor offers.
-var KnownEngines = []string{"tlsrec", "ciadpi", "tlsspoof", "tlsfrag", "warp"}
-
-// offered is KnownEngines for this config: warp only where a profile is set
-// (warp_profile, which the page does not edit). Offered without one, it could
-// be ticked and then never saved.
-func offered(c config.Config) []string {
-	out := make([]string, 0, len(KnownEngines))
-	for _, e := range KnownEngines {
-		if e != "warp" || c.WarpProfile != "" {
-			out = append(out, e)
-		}
-	}
-	return out
-}
+// KnownEngines are the engines the settings page has rows for. warp is not
+// among them: an installed WARP client's proxy has its own switch and is not
+// the form's to turn on or off.
+var KnownEngines = []string{"tlsrec", "ciadpi", "tlsspoof", "tlsfrag"}
 
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	c, err := config.Load(s.ConfigPath)
@@ -314,8 +303,8 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 		// Windows has no use for the switch: sing-box takes DNS over there
 		// whatever the setting says (internal/sysdns).
 		"dns_takeover": runtime.GOOS != "windows"}
-	if s.MenuBar != nil {
-		out["menubar"] = s.MenuBar()
+	if s.Looks != nil {
+		out["looks"] = s.Looks()
 	}
 	if err != nil {
 		// The service runs on the defaults while the file is like this (it
@@ -328,7 +317,7 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	} else if len(c.Warnings) > 0 {
 		out["warning"] = strings.Join(c.Warnings, "; ")
 	}
-	out["known_engines"] = offered(c)
+	out["known_engines"] = KnownEngines
 	out["settings"] = settingsOf(c)
 	out["system_language"] = i18n.System()
 	writeJSON(w, http.StatusOK, out)
@@ -420,7 +409,11 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	// The service reads the update setting and the language afresh; for the
 	// rest it has to start again, and it can do that itself (it runs with
 	// the rights for it): no command for the user to type.
-	live := in
+	// What the service will read, not the request: the page never sends WARP's
+	// engine and MergeConfig keeps it, so with WARP on every save (the
+	// language alone) counted as a change and restarted the service.
+	saved, _ := config.Parse(data) // MergeConfig checked that it parses
+	live := settingsOf(saved)
 	live.UpdateHours, live.Language = cur.UpdateCheckHours, cur.Language
 	was := settingsOf(cur)
 	message, restarted := i18n.T("Ayarlar kaydedildi.", "Settings saved."), false
@@ -492,5 +485,9 @@ func (s *Server) maint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf(i18n.T("bilinmeyen bakım eylemi %q", "unknown maintenance action %q"), action))
 		return
 	}
-	s.forward(w, ipc.Request{Cmd: "maint", Action: action}, 20*time.Second)
+	wait := 20 * time.Second
+	if strings.HasPrefix(action, "warp-") {
+		wait = 75 * time.Second // the service waits for WARP to connect
+	}
+	s.forward(w, ipc.Request{Cmd: "maint", Action: action}, wait)
 }

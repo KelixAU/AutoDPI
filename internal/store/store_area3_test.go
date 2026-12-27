@@ -248,6 +248,14 @@ func TestA3RekeyBasics(t *testing.T) {
 	if got := r.Networks(); len(got) != 1 || got[0].Key != "asn:1" || got[0].Label != "wifi" {
 		t.Fatalf("learned apart or renamed under the gateway key: %+v", got)
 	}
+	// Not one seen without its hardware address: that is every router at its
+	// address, and the next one's network got this list and wrote into it.
+	_, _ = r.Touch("gw:?x", "en0 via 192.168.1.1")
+	for range 2 { // the second time nothing is kept under the key any more
+		if err := r.Rekey("gw:?x", "asn:1"); err != nil || r.Resolve("gw:?x") != "gw:?x" {
+			t.Fatalf("a router without its MAC stands for %s (%v)", r.Resolve("gw:?x"), err)
+		}
+	}
 }
 
 func TestA3RekeyIntoExistingKeepsBothSidesWithoutDuplicates(t *testing.T) {

@@ -13,7 +13,10 @@ import (
 	"github.com/Shuushi0/AutoDPI/internal/config"
 	"github.com/Shuushi0/AutoDPI/internal/i18n"
 	"github.com/Shuushi0/AutoDPI/internal/ipc"
+	"github.com/Shuushi0/AutoDPI/internal/probe"
+	"github.com/Shuushi0/AutoDPI/internal/sysx"
 	"github.com/Shuushi0/AutoDPI/internal/update"
+	"github.com/Shuushi0/AutoDPI/internal/warp"
 )
 
 // The updater: the daemon looks for a newer release and announces it. When
@@ -97,6 +100,7 @@ type updater struct {
 	staged  *update.Staged
 	errKind string      // what err is about: check, download or install
 	asking  atomic.Bool // a look at the capture has not come back yet (proof)
+	pressed atomic.Bool // an Update press is still being carried out
 	// While an update is pending, how long this run's capture has worked, has
 	// failed for a reason that is sing-box's, and has failed for one that may
 	// be the network's (see captureProof).
@@ -108,35 +112,71 @@ func newUpdater(d *Daemon) *updater {
 	u.st = update.LoadState(u.file)
 	// No limit on a whole request: each caller sets its own (30s for the
 	// list; a download is limited by standing still, see update.Fetch).
-	u.http = &http.Client{CheckRedirect: update.HTTPSOnly, Transport: &http.Transport{
-		DialContext:           u.dial,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ForceAttemptHTTP2:     true,
+	over := func(dial probe.Dial) http.RoundTripper {
+		return &http.Transport{
+			DialContext:           u.dial(dial),
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ForceAttemptHTTP2:     true,
+		}
+	}
+	u.http = &http.Client{CheckRedirect: update.HTTPSOnly, Transport: elseEngines{
+		direct: over(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return d.dial.DialContext(ctx, network, addr)
+		}),
+		engines: over(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return probe.ViaSocks(fmt.Sprintf("127.0.0.1:%d", d.obsPort))(ctx, network, addr)
+		}),
 	}}
 	return u
 }
 
+// elseEngines asks again through the observer, and so the engines, what got
+// no answer directly. With GitHub blocked every browser on the computer opened
+// it and only the service could not: the version that copes with a new block
+// is the one that would not have arrived. For requests without a body.
+type elseEngines struct{ direct, engines http.RoundTripper }
+
+func (e elseEngines) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := e.direct.RoundTrip(req)
+	if err == nil || req.Context().Err() != nil {
+		return resp, err
+	}
+	if resp, eerr := e.engines.RoundTrip(req); eerr == nil {
+		return resp, nil
+	}
+	return nil, err
+}
+
 // dial reaches GitHub the way the daemon reaches everything: names through
 // its own DoH, sockets on the physical interface, never through the capture.
-func (u *updater) dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := u.d.resolve(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	var last error = fmt.Errorf("no address for %s", host)
-	for _, ip := range ips {
-		c, err := u.d.dial.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return c, nil
+// Where the DoH servers do not answer, the system's own resolver is asked: a
+// wrong address gets no further than the certificate.
+func (u *updater) dial(dial probe.Dial) probe.Dial {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
 		}
-		last = err
+		ips, err := u.d.resolve(ctx, host)
+		if err != nil {
+			var serr error
+			if ips, serr = net.DefaultResolver.LookupNetIP(ctx, "ip4", host); serr != nil {
+				return nil, err
+			}
+		}
+		var last error = fmt.Errorf("no address for %s", host)
+		for _, ip := range ips {
+			dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			c, err := dial(dctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
+			cancel()
+			if err == nil {
+				return c, nil
+			}
+			last = err
+		}
+		return nil, last
 	}
-	return nil, last
 }
 
 // settings reads how often to look for a release afresh: the page saves it
@@ -146,10 +186,7 @@ func (u *updater) settings() (hours int) {
 	// what the service itself words (the audit's findings) follows it from
 	// here on.
 	i18n.Reload()
-	c, err := config.Load(u.d.p.Config)
-	if err != nil && c.Engines == nil {
-		c = config.Default()
-	}
+	c, _ := config.Load(u.d.p.Config) // the defaults for a file that cannot be read
 	return c.UpdateCheckHours
 }
 
@@ -206,6 +243,7 @@ func (u *updater) resume() bool {
 	case update.RolledBack:
 		u.save()
 		u.d.log.Warn("update rolled back", "version", Version, "why", u.st.Last.Error)
+		u.leaveWarp()
 		return true
 	case update.Confirm:
 		u.save()
@@ -215,6 +253,30 @@ func (u *updater) resume() bool {
 		u.tidyConfig()
 	}
 	return false
+}
+
+// leaveWarp takes WARP's proxy out of the config file and puts the client back
+// in its mode, on the way back to the version before an update: the switch
+// in the apps may have written it while the update was unconfirmed, and a
+// version that does not know this engine refuses the whole file (0.2.4 runs
+// on the defaults then). One that knows it adds it again by itself (warpLoop).
+func (u *updater) leaveWarp() {
+	// Not waited for without end: the version that is taken back may be the
+	// one that never lets go of it.
+	c, stop := context.WithTimeout(context.Background(), 25*time.Second)
+	defer stop()
+	if u.d.lockWarp(c) {
+		defer u.d.warpMu.Unlock()
+	}
+	warp.Forget(u.d.p.Config, i18n.T)
+}
+
+// pending reports whether the running version is an update still waiting to be
+// confirmed: one that may yet be taken back.
+func (u *updater) pending() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.st.Pending != nil
 }
 
 // tidyConfig takes the settings this version no longer has out of the config
@@ -229,6 +291,13 @@ func (u *updater) tidyConfig() {
 		u.d.log.Warn("config", "err", err)
 	} else if did {
 		u.d.log.Info("config: removed the settings this version no longer has")
+		// Windows: the rewritten file has the directory's administrators-only
+		// access, and the tray could not read it until the next start (see run).
+		if u.d.p.System && sysx.IsRoot() {
+			if err := sysx.ShareConfig(u.d.p.Config); err != nil {
+				u.d.log.Warn("config.json stays unreadable for signed-in users", "err", err)
+			}
+		}
 	}
 }
 
@@ -387,6 +456,7 @@ func (u *updater) judge(ctx context.Context, p *update.Pending, step time.Durati
 			return true
 		}
 		u.d.log.Warn("update rolled back", "from", Version, "to", p.From)
+		u.leaveWarp()
 		u.d.restartSelf()
 		go u.d.note("update", Version, "rolled back to "+p.From)
 		return true
@@ -455,11 +525,11 @@ func (u *updater) loop(ctx context.Context) {
 	t := time.NewTicker(updateTick)
 	defer t.Stop()
 	for {
-		// A file an update moved aside and could not replace (something held
-		// it) goes back as soon as it lets itself be moved.
-		update.Heal(u.d.p)
 		hours := u.settings()
 		u.mu.Lock()
+		// A file an update moved aside and could not replace (something held
+		// it) goes back as soon as it lets itself be moved.
+		update.Heal(u.d.p, &u.st)
 		due := hours > 0 && olderThan(u.st.Checked, time.Duration(hours)*time.Hour)
 		u.mu.Unlock()
 		if due {
@@ -517,31 +587,21 @@ func (u *updater) check(ctx context.Context) bool {
 	return true
 }
 
-// lock takes the work lock: at once or not at all, or, with wait, whenever
-// the job that holds it is done. It reports whether it is held.
-func (u *updater) lock(wait bool) bool {
-	if wait {
-		u.work.Lock()
-		return true
-	}
-	return u.work.TryLock()
-}
-
-// fetch downloads and verifies the newer release. With wait it does so after
-// whatever job is running; otherwise it returns false when one is.
-func (u *updater) fetch(ctx context.Context, wait bool) bool {
-	if !u.lock(wait) {
-		return false
-	}
+// fetch downloads and verifies the newer release, after whatever job is
+// running. It returns errNoNewer when no newer release is known (any more).
+// Any other error is the download's, already shown and logged.
+func (u *updater) fetch(ctx context.Context) error {
+	u.work.Lock()
 	defer u.work.Unlock()
 	u.mu.Lock()
 	r := u.newer()
-	if r != nil && u.staged != nil && u.staged.Version == r.Version {
-		r = nil // the job waited for has fetched it
-	}
+	ready := r != nil && u.staged != nil && u.staged.Version == r.Version // the job waited for has fetched it
 	u.mu.Unlock()
 	if r == nil {
-		return true
+		return errNoNewer
+	}
+	if ready {
+		return nil
 	}
 	u.setPhase(phaseDownloading, "")
 	ctx, cancel := context.WithTimeout(ctx, fetchMax)
@@ -564,8 +624,8 @@ func (u *updater) fetch(ctx context.Context, wait bool) bool {
 			}
 			u.save()
 		}
-		u.d.logOnly("update", r.Version, "download: "+err.Error())
-		return true
+		u.d.note("update", r.Version, "download failed: "+err.Error()) // `autodpi update install` sends the user to the journal
+		return err
 	}
 	if u.st.Fetches != nil {
 		u.st.Fetches = nil
@@ -573,18 +633,16 @@ func (u *updater) fetch(ctx context.Context, wait bool) bool {
 	}
 	u.phase, u.staged = phaseReady, &st
 	u.d.logOnly("update", r.Version, "downloaded and verified")
-	return true
+	return nil
 }
 
 // install checks the staged release on this machine, swaps it in and restarts
-// into it. asked: the user pressed the button, which also goes ahead over an
-// update that is still unconfirmed.
-func (u *updater) install(ctx context.Context, asked bool) error {
-	// The user's "install now" waits for a check or a look that is under
-	// way: it has already been answered with "installing".
-	if !u.lock(asked) {
-		return errBusy
-	}
+// into it. The user pressed the button: it goes ahead over an update that is
+// still unconfirmed as well.
+func (u *updater) install(ctx context.Context) error {
+	// It waits for a check or a look that is under way: the press has already
+	// been answered with "installing".
+	u.work.Lock()
 	defer u.work.Unlock()
 	u.mu.Lock()
 	if u.staged == nil {
@@ -592,14 +650,10 @@ func (u *updater) install(ctx context.Context, asked bool) error {
 		return errNothingStaged
 	}
 	st := *u.staged
-	if p := u.st.Pending; p != nil && !asked && !olderThan(p.At, pendingMax) {
-		const why = "the last update is still being confirmed"
-		u.err, u.errKind = why, "install"
-		u.mu.Unlock()
-		return errors.New(why)
-	}
 	before := u.phase
-	u.phase = phaseInstalling
+	// The last try's error goes, as in a check and a download: it stood
+	// beside "installing" for the whole self test, as if this try had failed.
+	u.phase, u.err, u.errKind = phaseInstalling, "", ""
 	u.mu.Unlock()
 
 	// Outside the lock: the release's self test can take minutes on a slow
@@ -625,7 +679,7 @@ func (u *updater) install(ctx context.Context, asked bool) error {
 		// with the record as Swap left it.
 		u.phase, u.err, u.errKind = before, err.Error(), "install"
 		u.save()
-		if !update.Heal(u.d.p) {
+		if !update.Heal(u.d.p, &u.st) {
 			// Nothing at the program's own path, and no copy could be put
 			// there yet (something still holds the files). A restart now
 			// would have nothing to start: this process runs on, and the
@@ -666,8 +720,8 @@ func (u *updater) install(ctx context.Context, asked bool) error {
 }
 
 var (
-	errBusy          = errors.New("another update step is under way")
 	errNothingStaged = errors.New("nothing downloaded")
+	errNoNewer       = errors.New("no newer release is offered")
 )
 
 // request answers the "update" command: check, install or skip.
@@ -677,6 +731,14 @@ func (u *updater) request(ctx context.Context, r ipc.Request) (any, error) {
 		if update.Platform() == "" {
 			return nil, errors.New(r.T("bu sistem için güncelleme yayınlanmıyor", "no updates are published for this system"))
 		}
+		// Asked by hand: a version that was skipped is offered again. The apps
+		// have no other way back to it, and said "is out" with no button.
+		u.mu.Lock()
+		if u.st.Skipped != "" {
+			u.st.Skipped = ""
+			u.save()
+		}
+		u.mu.Unlock()
 		u.check(ctx) // when busy, the running job's result is what status shows
 	case "install":
 		if !u.supported() {
@@ -689,7 +751,14 @@ func (u *updater) request(ctx context.Context, r ipc.Request) (any, error) {
 		if rel == nil {
 			return nil, errors.New(r.T("yeni sürüm yok", "there is no newer version"))
 		}
+		// A double click on Update (the page redraws the button with the
+		// first answer) waited for the first press and then fetched and
+		// installed again: a failing one counted twice towards MaxTries.
+		if !u.pressed.CompareAndSwap(false, true) {
+			break
+		}
 		go func() {
+			defer u.pressed.Store(false)
 			ctx := u.d.runCtx
 			if ctx == nil {
 				ctx = context.Background()
@@ -697,15 +766,29 @@ func (u *updater) request(ctx context.Context, r ipc.Request) (any, error) {
 			u.mu.Lock()
 			ready := u.staged != nil && u.staged.Version == rel.Version
 			u.mu.Unlock()
-			if !ready {
-				u.fetch(ctx, true)
+			// A download that failed is not fetched again for the same press:
+			// one that does not match its signature would count twice towards
+			// update.MaxTries, and the archive would come down twice. A check
+			// this press waited for may have found the release withdrawn:
+			// then nothing is to be installed, and no install failed.
+			fetched := func() bool {
+				err := u.fetch(ctx)
+				if errors.Is(err, errNoNewer) {
+					u.d.logOnly("update", rel.Version, "install: the release is no longer offered")
+				}
+				return err == nil
 			}
-			err := u.install(ctx, true)
+			if !ready && !fetched() {
+				return
+			}
+			err := u.install(ctx)
 			if errors.Is(err, errNothingStaged) {
 				// The download was there and is gone: the last update was
 				// confirmed in between, and that clears the folder.
-				u.fetch(ctx, true)
-				err = u.install(ctx, true)
+				if !fetched() {
+					return
+				}
+				err = u.install(ctx)
 			}
 			if err != nil {
 				// The command has already answered "installing": the reason
