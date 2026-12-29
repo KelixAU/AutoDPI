@@ -26,6 +26,7 @@ import (
 	"github.com/Shuushi0/AutoDPI/internal/audit"
 	"github.com/Shuushi0/AutoDPI/internal/config"
 	"github.com/Shuushi0/AutoDPI/internal/domain"
+	"github.com/Shuushi0/AutoDPI/internal/ech"
 	"github.com/Shuushi0/AutoDPI/internal/embedded"
 	"github.com/Shuushi0/AutoDPI/internal/hoststate"
 	"github.com/Shuushi0/AutoDPI/internal/i18n"
@@ -137,6 +138,8 @@ type Daemon struct {
 	warpProxy bool             // the warp engine is the installed WARP client's local proxy
 	warpMu    sync.Mutex       // one change to the WARP client and its config keys at a time
 	obsPort   int
+	echMu     sync.Mutex
+	echSrv    *ech.Server // the ECH engine, once the switch is on
 
 	// warpOut: what listens on WARP's proxy port is not WARP's own proxy, or
 	// nothing does. Its sites go the unlisted way and the observer does not
@@ -2153,10 +2156,12 @@ func (d *Daemon) startSingBox(ctx context.Context) error {
 	}
 	d.applyList()
 	warpProcs, warpDomains := d.warpDirect()
+	d.echEnsure() // the CA exists before the switch is first turned on (see echEnsure)
 	cfg, err := singbox.Build(singbox.Options{
 		Engines: d.eng(), ObserverPort: d.obsPort, RuleDir: d.p.Run,
 		Tun: d.opt.TestPort == 0, TestPort: d.opt.TestPort,
 		BlockQUIC: d.cfg.BlockQUIC, SpoofSNI: d.cfg.SpoofSNI,
+		ECH:  d.echPort(),
 		IPv6: d.sbV6, DoH: d.cfg.DoHServers,
 		LocalDNS: d.sbGateway, LocalSuffixes: append(domain.LocalSuffixes(), d.cfg.LocalDomains...),
 		DirectDomains: slices.Concat(warpDomains, d.cfg.DirectDomains),

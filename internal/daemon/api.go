@@ -73,6 +73,9 @@ type Status struct {
 	Conflict string `json:"conflict,omitempty"`
 	// Warp is Cloudflare WARP as the last engine: the apps' WARP row.
 	Warp *WarpStatus `json:"warp,omitempty"`
+	// ECH is the ECH engine being on: the apps keep their "system proxy is
+	// on" card out of the way then, since AutoDPI needs no proxy of its own.
+	ECH bool `json:"ech,omitempty"`
 }
 
 type NetworkList struct {
@@ -147,7 +150,7 @@ func (d *Daemon) statusIn(T func(tr, en string) string) Status {
 		SingBoxPID: pid, Network: net, Entries: d.st.Count(net.Key), Open: d.openCount(),
 		Engines: d.engineNames(), Observer: d.obs.Stats(), Embedded: embedded.Embedded(),
 		Update: upd, Findings: findings, TrialLeft: d.trialLeft(), Conflict: tool,
-		Warp: d.warpStatus(),
+		Warp: d.warpStatus(), ECH: d.cfg.ECH,
 	}
 }
 

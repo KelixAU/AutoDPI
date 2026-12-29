@@ -285,11 +285,13 @@ type Settings struct {
 	UpdateHours int      `json:"update_check_hours"`
 	Direct      []string `json:"direct_domains"` // sites to leave alone
 	DoH         []string `json:"doh_servers"`    // the DNS servers, IP addresses
+	ECH         bool     `json:"ech"`            // the ECH engine (Safari)
+	ECHResolver string   `json:"ech_resolver"`   // Control D resolver for ECH lookups; empty: freedns
 }
 
 // settingsOf is the page's view of a config.
 func settingsOf(c config.Config) Settings {
-	return Settings{c.Engines, c.SpoofSNI, c.DNSTakeover, c.BlockQUIC, c.EscalateOnSilence, c.LocalDomains, c.RetestHours, c.HedgeMS, c.Language, c.UpdateCheckHours, c.DirectDomains, c.DoHServers}
+	return Settings{c.Engines, c.SpoofSNI, c.DNSTakeover, c.BlockQUIC, c.EscalateOnSilence, c.LocalDomains, c.RetestHours, c.HedgeMS, c.Language, c.UpdateCheckHours, c.DirectDomains, c.DoHServers, c.ECH, c.ECHResolver}
 }
 
 // KnownEngines are the engines the settings page has rows for. warp is not
@@ -367,6 +369,12 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := present["block_quic"]; !ok {
 		in.BlockQUIC = cur.BlockQUIC
+	}
+	if _, ok := present["ech"]; !ok {
+		in.ECH = cur.ECH
+	}
+	if _, ok := present["ech_resolver"]; !ok {
+		in.ECHResolver = cur.ECHResolver
 	}
 	if _, ok := present["escalate_on_silence"]; !ok {
 		in.Escalate = cur.EscalateOnSilence

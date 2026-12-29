@@ -88,9 +88,12 @@ struct DaemonStatus: Decodable, Equatable {
     /// Seconds left of a five-minute trial (daemon --for); 0 for the service.
     var trialLeft: Int = 0
     var warp: WarpInfo?
+    /// The ECH engine is on: AutoDPI needs no proxy of its own, so the
+    /// "system proxy is on" card stays away.
+    var ech: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case version, pid, state, detail, uptime, network, entries, open, engines, observer, embedded, update, warp
+        case version, pid, state, detail, uptime, network, entries, open, engines, observer, embedded, update, warp, ech
         case singboxPID = "singbox_pid"
         case trialLeft = "trial_left"
     }
@@ -113,6 +116,7 @@ struct DaemonStatus: Decodable, Equatable {
         update = try? c.decode(UpdateInfo.self, forKey: .update)
         trialLeft = (try? c.decode(Int.self, forKey: .trialLeft)) ?? 0
         warp = try? c.decode(WarpInfo.self, forKey: .warp)
+        ech = (try? c.decode(Bool.self, forKey: .ech)) ?? false
     }
 
     init(version: String, pid: Int, state: String, detail: String, uptime: String, singboxPID: Int,

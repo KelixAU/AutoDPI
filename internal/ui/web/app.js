@@ -849,6 +849,7 @@ function cfgBody() {
     spoof_sni: $("spoof_sni").value,
     dns_takeover: $("dns_takeover").checked,
     block_quic: $("block_quic").checked,
+    ech_resolver: $("ech_resolver").value.trim(),
     escalate_on_silence: $("escalate_on_silence").checked,
     local_domains: $("local_domains").value.split(/[\s,]+/).map((d) => asciiName(d.trim().replace(/^\./, "").toLowerCase())).filter(Boolean),
     retest_hours: parseInt($("retest_hours").value, 10) || 0,
@@ -870,6 +871,28 @@ function markDirty() {
 }
 $("cfgform").addEventListener("input", markDirty);
 $("cfgform").addEventListener("change", markDirty);
+// The resolver belongs to the ECH switch: with it off there is nothing to set.
+$("ech").addEventListener("change", switchECH);
+
+// The ECH switch is applied at once, by the service, the way the WARP row is:
+// it needs no administrator prompt and no Save.
+async function switchECH(ev) {
+  const on = ev.target.checked;
+  $("ech").disabled = true;
+  $("ech_resolver").closest(".field").hidden = !on;
+  try {
+    const r = await api("POST", "/api/maint/" + (on ? "ech-on" : "ech-off"));
+    const again = r.restarting ? T(" Servis yeniden başlıyor (birkaç saniye).", " The service is starting again (a few seconds).") : "";
+    if (r.warning) msg(r.warning + again, true, true);
+    else msg((on ? T("ECH açıldı.", "ECH is on.") : T("ECH kapatıldı.", "ECH is off.")) + again);
+  } catch (e) {
+    $("ech").checked = !on;
+    msg(e.message, true, true);
+  } finally {
+    $("ech").disabled = false;
+    setTimeout(refresh, 4000);
+  }
+}
 
 // The overview's engine card shows the values the file holds.
 function renderCfgSummary() {
@@ -907,6 +930,9 @@ async function loadConfig() {
     $("hedge_ms").value = s.hedge_ms;
     $("dns_takeover").checked = s.dns_takeover;
     $("block_quic").checked = s.block_quic;
+    $("ech").checked = !!s.ech;
+    $("ech_resolver").value = s.ech_resolver || "";
+    $("ech_resolver").closest(".field").hidden = !s.ech;
     $("escalate_on_silence").checked = !!s.escalate_on_silence;
     $("local_domains").value = (s.local_domains || []).join(", ");
     $("direct_domains").value = (s.direct_domains || []).join(", ");

@@ -93,7 +93,7 @@ struct KindStyle {
                 UpdateBanner(store: store, info: u, notice: n)
             }
 
-            if let p = store.localProxy { ProxyCard(store: store, proxy: p) }
+            if let p = store.localProxy, store.status?.ech != true { ProxyCard(store: store, proxy: p) }
 
             if let err = store.connectionError, err.isUnreachable {
                 if store.dnsLeftBehind { DNSLeftCard(store: store) }

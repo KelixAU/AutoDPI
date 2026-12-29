@@ -43,6 +43,9 @@ func (d *Daemon) maint(r ipc.Request) (any, error) {
 	case "warp-on", "warp-off":
 		return d.warpSwitch(r, r.Action == "warp-on")
 
+	case "ech-on", "ech-off":
+		return d.echSwitch(r, r.Action == "ech-on")
+
 	case "flush-dns":
 		if err := flushDNS(); err != nil {
 			return nil, err

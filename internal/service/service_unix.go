@@ -34,6 +34,11 @@ func Install(p paths.Set, self string) error { return launchd.Install(p, self) }
 func Uninstall(p paths.Set, purge bool) error {
 	err := launchd.Uninstall(p, purge)
 	if err == nil {
+		// The ECH engine's certificate was trusted by a settings save; it
+		// goes with the service that made it, so nothing of AutoDPI stays
+		// trusted after it is gone.
+		_ = exec.Command("/usr/bin/security", "remove-trusted-cert", "-d",
+			filepath.Join(p.Support, "ech", "ca.pem")).Run()
 		_ = os.Remove(agentPath) // the app is no longer opened at login
 		if purge {
 			// Purge means nothing of AutoDPI stays: the app that install

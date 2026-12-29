@@ -45,6 +45,20 @@ type Config struct {
 	// not get along with being relayed (a bank, a school portal, a game's
 	// own checks), where the only way out used to be pausing everything.
 	DirectDomains []string `json:"direct_domains"`
+	// ECH sends Safari's TLS through an engine of AutoDPI's own that encrypts
+	// the server name (Encrypted Client Hello) for the sites that publish a
+	// key, and passes every other connection through untouched. Off by
+	// default: it needs a certificate from AutoDPI's own CA, trusted once.
+	ECH bool `json:"ech"`
+	// ECHResolver is the resolver the ECH engine asks for HTTPS records: a
+	// Control D resolver ID (its own filtering), or a full DoH URL. Empty
+	// uses Control D's public freedns resolver, so the engine works out of
+	// the box and no ID of anyone's is built in.
+	ECHResolver string `json:"ech_resolver"`
+	// ECHAllApps sends every app's TCP 443 to the ECH engine instead of
+	// Safari's alone. For a system where the per-process match does not
+	// answer; every app then sees the local CA on hosts that publish a key.
+	ECHAllApps bool `json:"ech_all_apps"`
 	// RetestHours is how often listed domains are re-checked for lifted blocks.
 	RetestHours int `json:"retest_hours"`
 	// DNSTakeover points the active network service's resolver at 1.1.1.1
@@ -109,6 +123,7 @@ func Default() Config {
 		Engines:     []string{"tlsrec", "ciadpi", "tlsspoof"},
 		HedgeMS:     1200,
 		BlockQUIC:   true,
+		ECHAllApps:  true,
 		RetestHours: 3,
 		SpoofSNI:    "www.google.com",
 		DNSTakeover: true,
@@ -146,6 +161,7 @@ func parse(b []byte, name string) (Config, error) {
 	if l := i18n.Normalize(c.Language); l != "" {
 		c.Language = l // "TR", "tr-TR", "en_US.UTF-8": what the language choice accepts
 	}
+	c.ECHResolver = strings.TrimSpace(c.ECHResolver)
 	// As sing-box matches them: lower case, no spaces, no leading dot. It
 	// does not tidy a configured suffix itself, so "CORP" or " corp" was
 	// accepted here and then matched nothing: the company's names went to
@@ -167,6 +183,24 @@ func parse(b []byte, name string) (Config, error) {
 }
 
 var knownEngines = map[string]bool{"ciadpi": true, "tlsrec": true, "tlsfrag": true, "tlsspoof": true, "warp": true}
+
+// CheckECHResolver accepts what ech_resolver may hold: nothing (Control D's
+// public freedns resolver), a Control D resolver ID, or a full DoH URL.
+func CheckECHResolver(v string) error {
+	if v == "" || strings.HasPrefix(v, "https://") {
+		return nil
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			if r < 'a' || r > 'z' {
+				if r < 'A' || r > 'Z' {
+					return errors.New(i18n.T("config: ech_resolver bir Control D çözümleyici kimliği ya da https adresi olmalı", "config: ech_resolver must be a Control D resolver ID or an https address"))
+				}
+			}
+		}
+	}
+	return nil
+}
 
 // MaxUpdateCheckHours is the longest update_check_hours: a month.
 const MaxUpdateCheckHours = 24 * 30
@@ -190,6 +224,9 @@ func (c Config) Validate() error {
 	}
 	if c.WarpProxyPort < 0 || c.WarpProxyPort > 65535 {
 		return errors.New(i18n.T("config: warp_proxy_port 0 ile 65535 arasında olmalı", "config: warp_proxy_port must be between 0 and 65535"))
+	}
+	if err := CheckECHResolver(c.ECHResolver); err != nil {
+		return err
 	}
 	if c.HedgeMS < 50 || c.RetestHours < 1 {
 		return errors.New(i18n.T("config: değer aralık dışında (hedge_ms en az 50, retest_hours en az 1)",

@@ -55,6 +55,13 @@ type Options struct {
 	DirectDomains []string // sites, with every name under them, that go out untouched (config direct_domains)
 	SpoofSNI      string   // decoy server name for TLSSpoof engines, default www.google.com
 	SpoofMethod   string   // how the server discards the decoy, default wrong-ack
+	// ECH is the port of AutoDPI's own ECH engine, 0 when it is off. Safari's
+	// TLS to whatever the list did not claim goes through it; the engine
+	// encrypts the name where the site publishes a key and passes the
+	// connection through where it does not. ECHProcs names the processes it
+	// takes; empty takes every app's.
+	ECH      int
+	ECHProcs []string
 }
 
 const placeholder = "placeholder.invalid"
@@ -151,6 +158,19 @@ func selfProcs() []string {
 // the tests can pin the Windows configuration on the machine that builds the
 // release, which is not a Windows one.
 var goos = runtime.GOOS
+
+// ECHProcs are the processes whose TLS the ECH engine handles: Safari, and the
+// two WebKit processes that carry its connections (the network process opens
+// the sockets, the content process opens some of its own).
+var ECHProcs = []string{"Safari", "com.apple.WebKit.Networking", "com.apple.WebKit.WebContent"}
+
+// ECHPaths are the same processes by executable path, for systems where the
+// name lookup does not answer.
+var ECHPaths = []string{
+	`(?i)/Safari\.app/Contents/MacOS/Safari$`,
+	`(?i)/com\.apple\.WebKit\.Networking$`,
+	`(?i)/com\.apple\.WebKit\.WebContent$`,
+}
 
 type obj = map[string]any
 
@@ -420,6 +440,39 @@ func Build(o Options) ([]byte, error) {
 	// the list rules below.
 	rules = append(rules, obj{"rule_set": tags, "port": o.ObservePorts, "network": []string{"tcp"}, "protocol": []string{"tls"}, "outbound": "observer"})
 	rules = append(rules, listRules...)
+	if o.ECH > 0 {
+		// ECH: what the list above did not claim goes to the local ECH engine.
+		// Listed sites keep their engines: a split or rewritten ClientHello
+		// cannot also be an encrypted one. No system proxy is involved.
+		outbounds = append(outbounds, obj{"type": "socks", "tag": "ech", "server": "127.0.0.1", "server_port": o.ECH})
+		route := func(extra obj) obj {
+			r := obj{"port": o.ObservePorts, "network": []string{"tcp"}, "outbound": "ech"}
+			for k, v := range extra {
+				r[k] = v
+			}
+			return r
+		}
+		quic := func(extra obj) obj {
+			r := obj{"port": []int{443}, "network": []string{"udp"}, "action": "reject"}
+			for k, v := range extra {
+				r[k] = v
+			}
+			return r
+		}
+		procs := o.ECHProcs
+		if len(procs) == 0 {
+			rules = append(rules, route(nil), quic(nil))
+		} else {
+			rules = append(rules, route(obj{"process_name": procs}))
+			// The same processes again by path: on a system where the name
+			// lookup fails the name rule matches nothing, and the path does.
+			rules = append(rules, route(obj{"process_path_regex": ECHPaths}))
+			// A proxy cannot carry QUIC, and a browser that has it keeps using
+			// HTTP/3 to exactly the sites ECH is for. Refused for these
+			// processes alone, it falls back to TCP, where the engine is.
+			rules = append(rules, quic(obj{"process_name": procs}), quic(obj{"process_path_regex": ECHPaths}))
+		}
+	}
 	rules = append(rules, obj{"port": o.ObservePorts, "network": []string{"tcp"}, "outbound": "observer"})
 
 	cfg := obj{
