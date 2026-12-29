@@ -185,7 +185,15 @@ func (s *Server) accept(ln net.Listener, ctx context.Context) {
 const maxConns = 4096
 
 func (s *Server) handle(c net.Conn) {
-	defer c.Close()
+	// A connection a handler takes over (an upgrade) is closed by that handler
+	// when it is done with it, not here: closing it here ends the WebSocket
+	// the moment it is established.
+	own := true
+	defer func() {
+		if own {
+			c.Close()
+		}
+	}()
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
@@ -228,7 +236,7 @@ func (s *Server) handle(c net.Conn) {
 	// The bytes the name was read from go back in front of the handshake.
 	cc := &replay{Conn: c, r: io.MultiReader(bytes.NewReader(pre), br)}
 	tcfg := &tls.Config{Certificates: []tls.Certificate{*leaf}, NextProtos: []string{"h2", "http/1.1"}}
-	s.serve(tls.Server(cc, tcfg), tcfg, name)
+	own = !s.serve(tls.Server(cc, tcfg), tcfg, name)
 }
 
 // socksHandshake reads the SOCKS5 greeting and CONNECT request, answers, and

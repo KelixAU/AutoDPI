@@ -12,14 +12,16 @@ import (
 )
 
 // serve answers the browser on one connection, HTTP/2 or HTTP/1.1, and blocks
-// until the connection ends.
+// until the connection ends. It reports whether a handler took the connection
+// over (an upgrade): the caller must then leave it open, because the relay
+// closes it when it is done.
 //
 // The browser's side is a real HTTP server (net/http, including its own HTTP/2
 // support) and the site's side is a real HTTP client, so keep-alive, streaming,
 // request bodies and upgrades are all handled by the standard library rather
 // than by hand. Both are shared per site: a browser connection is cheap, and
 // the connection to the site behind it is reused.
-func (s *Server) serve(tc *tls.Conn, cfg *tls.Config, host string) {
+func (s *Server) serve(tc *tls.Conn, cfg *tls.Config, host string) (takenOver bool) {
 	done := make(chan struct{})
 	var once sync.Once
 	srv := &http.Server{
@@ -27,6 +29,9 @@ func (s *Server) serve(tc *tls.Conn, cfg *tls.Config, host string) {
 		TLSConfig:         cfg,
 		ReadHeaderTimeout: 20 * time.Second,
 		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateHijacked {
+				takenOver = true
+			}
 			if st == http.StateClosed || st == http.StateHijacked {
 				once.Do(func() { close(done) })
 			}
@@ -37,6 +42,7 @@ func (s *Server) serve(tc *tls.Conn, cfg *tls.Config, host string) {
 	// h2. oneConn serves exactly this connection, with no port of its own.
 	srv.Serve(&oneConn{c: tc})
 	<-done
+	return takenOver
 }
 
 // proxy forwards to one site, over that site's shared transport.
