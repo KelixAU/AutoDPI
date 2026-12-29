@@ -19,7 +19,7 @@ import (
 // MaintActions are the actions of the "maint" command. They run in the
 // daemon, which is root, so neither the command line nor the settings page
 // needs an administrator prompt for them.
-var MaintActions = []string{"clear-logs", "restart", "shutdown", "flush-dns", "retest", "reset-list", "reset-all-lists", "reconcile", "warp-on", "warp-off"}
+var MaintActions = []string{"clear-logs", "restart", "shutdown", "flush-dns", "retest", "reset-list", "reset-all-lists", "reconcile", "warp-on", "warp-off", "ech-on", "ech-off"}
 
 // UpdateActions are the actions of the "update" command: look for a newer
 // release now, download and install it now, or stop announcing it.

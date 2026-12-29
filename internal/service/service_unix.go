@@ -32,6 +32,10 @@ func LogPath(paths.Set) string { return launchd.DaemonLog }
 func Install(p paths.Set, self string) error { return launchd.Install(p, self) }
 
 func Uninstall(p paths.Set, purge bool) error {
+	// Before the files, not after: remove-trusted-cert reads the certificate
+	// from the path, and a purge deletes it. Run afterwards, it failed and the
+	// certificate stayed trusted with AutoDPI gone.
+	untrustECH(p)
 	err := launchd.Uninstall(p, purge)
 	if err == nil {
 		_ = os.Remove(agentPath) // the app is no longer opened at login
@@ -45,6 +49,14 @@ func Uninstall(p paths.Set, purge bool) error {
 		removeUserTraces(purge)
 	}
 	return err
+}
+
+// untrustECH takes the ECH engine's certificate out of the system keychain,
+// for every way the service can go away: it was trusted by a settings save,
+// so nothing of AutoDPI stays trusted after it is gone.
+func untrustECH(p paths.Set) {
+	_ = exec.Command("/usr/bin/security", "remove-trusted-cert", "-d",
+		filepath.Join(p.Support, "ech", "ca.pem")).Run()
 }
 
 // removeApp closes the menu bar app and deletes it. Only the copy install

@@ -1,0 +1,213 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Shuushi0/AutoDPI/internal/config"
+	"github.com/Shuushi0/AutoDPI/internal/ech"
+	"github.com/Shuushi0/AutoDPI/internal/fsx"
+	"github.com/Shuushi0/AutoDPI/internal/ipc"
+	"github.com/Shuushi0/AutoDPI/internal/singbox"
+)
+
+// echEnsure makes the engine, and with it the CA, without starting the
+// listener. The certificate has to exist before the switch is first turned
+// on: the page's one administrator prompt then trusts it in the same step
+// that saves the switch.
+func (d *Daemon) echEnsure() *ech.Server {
+	d.echMu.Lock()
+	defer d.echMu.Unlock()
+	if d.echSrv == nil {
+		d.echSrv = d.newECH()
+	}
+	return d.echSrv
+}
+
+func (d *Daemon) newECH() *ech.Server {
+	// Out of the capture, or this engine feeds itself: a connection that
+	// enters our own TUN comes back to this listener, and the daemon's file
+	// descriptors are gone in seconds (see netx.Dialer).
+	var dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	if d.dial != nil {
+		dial = d.dial.DialContext
+	}
+	srv, err := ech.New(ech.Options{
+		Dir:  filepath.Join(d.p.Support, "ech"),
+		DoH:  echResolvers(d.cfg.ECHResolver, d.cfg.DoHServers),
+		Log:  d.log,
+		Dial: dial,
+	})
+	if err != nil {
+		d.log.Warn("ech engine not created", "err", err)
+		return nil
+	}
+	return srv
+}
+
+// echPort starts the ECH engine when the switch is on and returns the port
+// sing-box should send the traffic to. 0 leaves the engine out of the capture.
+//
+// The engine runs in this process: no second binary to install, sign or
+// supervise, and it stops with the service.
+func (d *Daemon) echPort() int {
+	if !d.cfg.ECH {
+		return 0
+	}
+	d.echMu.Lock()
+	defer d.echMu.Unlock()
+	if d.echSrv == nil {
+		d.echSrv = d.newECH()
+	}
+	srv := d.echSrv
+	if srv == nil {
+		return 0
+	}
+	if !ech.Trusted(srv.CAPath()) {
+		// The certificate this engine presents is not the one this Mac trusts
+		// (removed by hand, or a purge left an older one behind): every page
+		// it inspected would show a warning. Trust it again; when that does
+		// not work, leave the engine out of the capture rather than break
+		// pages quietly.
+		if err := ech.Trust(srv.CAPath()); err != nil {
+			d.log.Warn("ech: the certificate is not trusted; the engine stays out of the capture", "err", err)
+			d.note("ech", "", "not trusted: "+err.Error())
+			return 0
+		}
+	}
+	if srv.Port() > 0 {
+		return srv.Port()
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		d.log.Warn("ech engine not started", "err", err)
+		return 0
+	}
+	d.log.Info("ech engine on", "port", srv.Port(), "ca", srv.CAPath())
+	return srv.Port()
+}
+
+// echResolvers is where the ECH engine asks for HTTPS records: the user's own
+// Control D resolver first when one is set (its filtering applies), then the
+// configured DoH servers, so a resolver that is down or that strips the ECH
+// key costs nothing.
+func echResolvers(own string, servers []string) []string {
+	out := make([]string, 0, len(servers)+2)
+	switch {
+	case own == "":
+		out = append(out, "https://freedns.controld.com/p2") // Control D's public resolver
+	case strings.HasPrefix(own, "https://"):
+		out = append(out, own)
+	default:
+		out = append(out, "https://dns.controld.com/"+own)
+	}
+	return append(out, dohURLs(servers)...)
+}
+
+// dohURLs turns the configured resolver addresses (IP literals, see
+// config.DoHServers) into DoH endpoints the engine can post to.
+func dohURLs(servers []string) []string {
+	out := make([]string, 0, len(servers))
+	for _, s := range servers {
+		s = strings.TrimSpace(s)
+		switch {
+		case s == "":
+		case strings.HasPrefix(s, "https://"):
+			out = append(out, s)
+		default:
+			out = append(out, "https://"+s+"/dns-query")
+		}
+	}
+	if len(out) == 0 {
+		out = []string{"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"}
+	}
+	return out
+}
+
+// echProcs is what the ECH rule matches: Safari and its WebKit processes, or
+// nothing at all when the switch is set to cover every app.
+func echProcs(all bool) []string {
+	if all {
+		return nil
+	}
+	return singbox.ECHProcs
+}
+
+// echSwitch turns the ECH engine on or off: the Settings switch. It runs in
+// the service, which is root, so it needs no administrator prompt, the same
+// way the WARP switch does not (see warpSwitch).
+//
+// The certificate is trusted when the switch goes on and removed when it goes
+// off, so nothing of AutoDPI stays trusted while the feature is off. Nothing
+// is stored: there is no password to store.
+func (d *Daemon) echSwitch(r ipc.Request, on bool) (any, error) {
+	if d.restart.Load() || (d.runCtx != nil && d.runCtx.Err() != nil) {
+		return nil, errors.New(r.T("servis yeniden başlıyor; biraz sonra yeniden deneyin", "the service is starting again; try again in a moment"))
+	}
+	if err := editConfig(d.p.Config, "ech", on); err != nil {
+		return nil, err
+	}
+	d.cfg.ECH = on
+	out := map[string]any{"on": on}
+	if on {
+		srv := d.echEnsure()
+		if srv == nil {
+			return nil, errors.New(r.T("ECH motoru kurulamadı", "the ECH engine could not be set up"))
+		}
+		if err := ech.Trust(srv.CAPath()); err != nil {
+			// Never leave it on with a certificate nothing trusts: the pages
+			// it would inspect show a warning and the user has no idea why.
+			// Back off, and say what to run once by hand.
+			d.cfg.ECH = false
+			_ = editConfig(d.p.Config, "ech", false)
+			return nil, fmt.Errorf(r.T("sertifika güvenilir yapılamadı (%v); ECH kapalı bırakıldı. Bir kez şunu çalıştırın: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"%s\"",
+				"the certificate could not be trusted (%v); ECH was left off. Run this once: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"%s\""), err, srv.CAPath())
+		}
+		d.note("ech", "", "on")
+	} else {
+		// The certificate stays trusted while the switch is off: macOS asks
+		// for a password to trust it, the service cannot always give one, and
+		// a switch that needs a Terminal to come back on is worse than a
+		// trusted certificate that is not being used. Uninstall removes it.
+		d.note("ech", "", "off")
+	}
+	// The rule is part of the capture's configuration, which is built at
+	// start: a new start is what puts it in or takes it out.
+	if d.opt.Supervised {
+		d.restart.Store(true)
+		d.stopSoon()
+		out["restarting"] = true
+	}
+	return out, nil
+}
+
+// editConfig sets one key in config.json, keeping every other key, and refuses
+// a result the service could not start with.
+func editConfig(path, key string, value any) error {
+	raw := map[string]json.RawMessage{}
+	if b, err := os.ReadFile(path); err == nil {
+		if _, perr := config.Parse(b); perr != nil || json.Unmarshal(b, &raw) != nil || raw == nil {
+			raw = map[string]json.RawMessage{} // a file the service ignores: start from nothing
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	b, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	raw[key] = b
+	data, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return err
+	}
+	if _, err := config.Parse(data); err != nil {
+		return err
+	}
+	return fsx.WriteFile(path, append(data, '\n'), 0o644)
+}

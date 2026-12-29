@@ -621,6 +621,8 @@ func maintDone(action string) string {
 		"reconcile":       i18n.T("yakalama yeniden değerlendiriliyor", "the capture is being re-evaluated"),
 		"warp-on":         i18n.T("Cloudflare WARP proxy kipine alındı ve son motor olarak eklendi; servis yeniden başlıyor", "Cloudflare WARP was put in proxy mode and added as the last engine; the service is restarting"),
 		"warp-off":        i18n.T("WARP motoru kaldırıldı ve WARP eski kipine alındı; servis yeniden başlıyor", "the WARP engine was removed and WARP was put back in its earlier mode; the service is restarting"),
+		"ech-on":          i18n.T("ECH açıldı; servis yeniden başlıyor (~10 sn)", "ECH is on; the service is restarting (~10 s)"),
+		"ech-off":         i18n.T("ECH kapatıldı; servis yeniden başlıyor (~10 sn)", "ECH is off; the service is restarting (~10 s)"),
 	}[action]
 }
 
