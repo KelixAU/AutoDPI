@@ -57,6 +57,7 @@ struct KindStyle {
         case "shutdown": return .init(symbol: "power.circle.fill", color: .red, label: loc("Kapatma", "Shutdown"))
         case "list-reset": return .init(symbol: "trash.circle.fill", color: .orange, label: loc("Liste sıfırlandı", "List reset"))
         case "warp": return .init(symbol: "gearshape.2.fill", color: .purple, label: "WARP")
+        case "ech": return .init(symbol: "lock.fill", color: .teal, label: "ECH")
         case "update": return .init(symbol: "arrow.down.circle.fill", color: .blue, label: loc("Güncelleme", "Update"))
         default: return .init(symbol: "circle.fill", color: .gray, label: kind)
         }
