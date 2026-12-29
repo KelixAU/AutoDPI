@@ -67,6 +67,9 @@ type Server struct {
 	// sessions lets a site's next connection resume instead of paying for a
 	// full handshake again.
 	sessions tls.ClientSessionCache
+	trMu     sync.Mutex
+	trs      map[string]*hostTransport // one per site, kept while it is in use
+	addrs    map[string]string         // the address sing-box last gave for a site
 	mu       sync.Mutex
 	stats    Stats
 	seen     map[string]bool // hosts already named in the log at Info
@@ -210,12 +213,22 @@ func (s *Server) handle(c net.Conn) {
 		s.tunnel(c, br, pre, addr, host, "no name in the ClientHello")
 		return
 	}
-	ech := s.echConfig(name)
-	if len(ech) == 0 {
+	if len(s.echConfig(name)) == 0 {
 		s.tunnel(c, br, pre, addr, name, "no ECH key")
 		return
 	}
-	s.mitm(c, br, pre, addr, name, ech)
+	leaf, err := s.ca.certFor(name)
+	if err != nil {
+		s.log.Warn("ech: cannot mint certificate", "host", name, "err", err)
+		s.tunnel(c, br, pre, addr, name, "no certificate")
+		return
+	}
+	s.setAddress(name, addr)
+	s.note(name, "inspecting", "")
+	// The bytes the name was read from go back in front of the handshake.
+	cc := &replay{Conn: c, r: io.MultiReader(bytes.NewReader(pre), br)}
+	tcfg := &tls.Config{Certificates: []tls.Certificate{*leaf}, NextProtos: []string{"h2", "http/1.1"}}
+	s.serve(tls.Server(cc, tcfg), tcfg, name)
 }
 
 // socksHandshake reads the SOCKS5 greeting and CONNECT request, answers, and
@@ -424,141 +437,6 @@ func (s *Server) tunnel(c net.Conn, br *bufio.Reader, pre []byte, addr, host, wh
 		up.Close()
 	}()
 	io.Copy(c, up)
-}
-
-// mitm terminates the client's TLS with a certificate we minted and speaks TLS
-// to the real site with ECH.
-func (s *Server) mitm(c net.Conn, br *bufio.Reader, pre []byte, addr, host string, echConfig []byte) {
-	leaf, err := s.ca.certFor(host)
-	if err != nil {
-		s.log.Warn("ech: cannot mint certificate", "host", host, "err", err)
-		return
-	}
-	// The bytes the name was read from go back in front of the handshake.
-	cc := &replay{Conn: c, r: io.MultiReader(bytes.NewReader(pre), br)}
-	tc := tls.Server(cc, &tls.Config{Certificates: []tls.Certificate{*leaf}, NextProtos: []string{"h2", "http/1.1"}})
-	if err := tc.Handshake(); err != nil {
-		s.log.Debug("ech: client handshake failed", "host", host, "err", err)
-		return
-	}
-	s.note(host, "inspecting", "")
-	if tc.ConnectionState().NegotiatedProtocol == "h2" {
-		// serveH2 closes it: the server it hands the connection to does.
-		s.serveH2(tc, addr, host, echConfig)
-		return
-	}
-	defer tc.Close()
-
-	// One connection to the site, kept for as long as both ends want it: the
-	// browser opens a connection per page and puts many requests on it, and
-	// closing the site's end after each one made it pay for a handshake it
-	// would not otherwise have made.
-	var up net.Conn
-	var ur *bufio.Reader
-	closeUp := func() {
-		if up != nil {
-			up.Close()
-			up, ur = nil, nil
-		}
-	}
-	defer closeUp()
-
-	cr := bufio.NewReader(tc)
-	for {
-		req, err := http.ReadRequest(cr)
-		if err != nil {
-			return
-		}
-		req.URL.Scheme = "https"
-		req.URL.Host = host
-		req.RequestURI = ""
-
-		if up == nil {
-			var encrypted bool
-			up, encrypted, err = s.dialUpstream(addr, host, echConfig)
-			if err != nil {
-				s.log.Debug("ech: upstream failed", "host", host, "err", err)
-				fmt.Fprintf(tc, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-				return
-			}
-			s.count(encrypted, !encrypted, false)
-			ur = bufio.NewReader(up)
-		}
-		if err := req.Write(up); err != nil {
-			return
-		}
-		resp, err := http.ReadResponse(ur, req)
-		if err != nil {
-			return
-		}
-		// A proxy cannot see QUIC, so keep the client on TCP.
-		resp.Header.Del("Alt-Svc")
-		if err := resp.Write(tc); err != nil {
-			resp.Body.Close()
-			return
-		}
-		upgrade := resp.StatusCode == 101
-		resp.Body.Close()
-		if upgrade {
-			// WebSocket and the like: from here it is not HTTP any more.
-			go func() {
-				io.Copy(up, cr)
-				up.Close()
-			}()
-			io.Copy(tc, ur)
-			return
-		}
-		if resp.Close || req.Close {
-			closeUp()
-			if req.Close {
-				return
-			}
-		}
-	}
-}
-
-// dialUpstream connects to the site, with ECH when it publishes a key.
-func (s *Server) dialUpstream(addr, host string, echConfig []byte) (net.Conn, bool, error) {
-	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"},
-		ClientSessionCache: s.sessions}
-	if len(echConfig) > 0 {
-		cfg.EncryptedClientHelloConfigList = echConfig
-		cfg.MinVersion = tls.VersionTLS13
-	}
-	conn, err := s.tlsDial(addr, cfg)
-	if err != nil {
-		var rej *tls.ECHRejectionError
-		if errors.As(err, &rej) && len(rej.RetryConfigList) > 0 {
-			cfg.EncryptedClientHelloConfigList = rej.RetryConfigList
-			conn, err = s.tlsDial(addr, cfg)
-		}
-	}
-	if err != nil && len(cfg.EncryptedClientHelloConfigList) > 0 {
-		// Never lose the page over ECH: fall back to a plain handshake, loudly.
-		s.log.Warn("ech: ECH failed, falling back to plaintext", "host", host, "err", err)
-		cfg.EncryptedClientHelloConfigList = nil
-		cfg.MinVersion = tls.VersionTLS12
-		conn, err = s.tlsDial(addr, cfg)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return conn, conn.ConnectionState().ECHAccepted, nil
-}
-
-func (s *Server) tlsDial(addr string, cfg *tls.Config) (*tls.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	raw, err := s.dial(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	c := tls.Client(raw, cfg)
-	if err := c.HandshakeContext(ctx); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	return c, nil
 }
 
 // ---- certificate authority ----
@@ -835,7 +713,8 @@ func skipName(b []byte, i int) int {
 
 // dialUpstreamCtx is dialUpstream with a context, for the HTTP/2 path where a
 // request can be cancelled while its connection is being made.
-func (s *Server) dialUpstreamCtx(ctx context.Context, addr, host string, echConfig []byte) (net.Conn, bool, error) {
+func (s *Server) dialUpstreamCtx(ctx context.Context, addr, host string) (net.Conn, bool, error) {
+	echConfig := s.echConfig(host)
 	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"},
 		ClientSessionCache: s.sessions}
 	if len(echConfig) > 0 {
