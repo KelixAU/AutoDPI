@@ -207,30 +207,47 @@ func (s *Server) handle(c net.Conn) {
 	}
 	addr := net.JoinHostPort(host, fmt.Sprint(port))
 	if port != 443 {
-		s.tunnel(c, br, nil, addr, host, "port "+fmt.Sprint(port))
+		s.tunnel(c, br, nil, nil, addr, host, "port "+fmt.Sprint(port))
 		return
 	}
-	// sing-box hands the destination over as an address, not a name; the name
-	// ECH needs is the one in the ClientHello. It is read here, and what was
-	// read goes back in front of the connection for whoever gets it next.
-	name, pre := host, []byte(nil)
-	if net.ParseIP(host) != nil {
-		name, pre = peekSNI(c)
+	// The name ECH needs is the one in the ClientHello, and only a ClientHello
+	// can be inspected at all: sing-box hands the destination over as an
+	// address or as a name, and a connection that is not TLS (an SSH tunnel on
+	// 443, say) is passed through untouched rather than handed to a TLS server
+	// that would drop it. What was read goes back in front of the connection
+	// for whoever gets it next.
+	sni, pre, isTLS := peekSNI(c)
+	if !isTLS {
+		s.tunnel(c, br, pre, nil, addr, host, "not TLS")
+		return
+	}
+	name := sni
+	if name == "" && net.ParseIP(host) == nil {
+		name = host // no name in the ClientHello: the one the capture gave
 	}
 	if name == "" || net.ParseIP(name) != nil {
-		s.tunnel(c, br, pre, addr, host, "no name in the ClientHello")
+		s.tunnel(c, br, pre, nil, addr, host, "no name in the ClientHello")
 		return
 	}
+	// The lookup is a round trip that has to finish before the browser's
+	// handshake can be answered, and the connection to the site is another.
+	// Started together, a site without a key pays for one, not both. A site
+	// already known to have a key is left to the transport that keeps it.
+	var up *dialed
+	if !s.echKnown(name) {
+		up = s.dialSoon(addr)
+	}
 	if len(s.echConfig(name)) == 0 {
-		s.tunnel(c, br, pre, addr, name, "no ECH key")
+		s.tunnel(c, br, pre, up, addr, name, "no ECH key")
 		return
 	}
 	leaf, err := s.ca.certFor(name)
 	if err != nil {
 		s.log.Warn("ech: cannot mint certificate", "host", name, "err", err)
-		s.tunnel(c, br, pre, addr, name, "no certificate")
+		s.tunnel(c, br, pre, up, addr, name, "no certificate")
 		return
 	}
+	up.discard()
 	s.setAddress(name, addr)
 	s.note(name, "inspecting", "")
 	// The bytes the name was read from go back in front of the handshake.
@@ -314,30 +331,30 @@ type replay struct {
 func (r *replay) Read(p []byte) (int, error) { return r.r.Read(p) }
 
 // peekSNI reads the ClientHello and returns the server name in it, with the
-// bytes read so they can be replayed. Empty when the connection does not
-// start with a ClientHello, carries no name, or does not answer in time: the
-// caller then tunnels it untouched.
-func peekSNI(c net.Conn) (string, []byte) {
+// bytes read so they can be replayed, and whether what came was a TLS
+// handshake at all. The name is empty when the ClientHello carries none or
+// does not answer in time; the caller then tunnels the connection untouched.
+func peekSNI(c net.Conn) (string, []byte, bool) {
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	defer c.SetReadDeadline(time.Time{})
 	head := make([]byte, 5)
 	n, err := io.ReadFull(c, head)
 	if err != nil {
-		return "", head[:n] // whatever came: tunnelled with it
+		return "", head[:n], false // whatever came: tunnelled with it
 	}
 	if head[0] != 0x16 || head[1] != 0x03 { // not a TLS handshake record
-		return "", head
+		return "", head, false
 	}
 	size := int(binary.BigEndian.Uint16(head[3:]))
 	if size <= 0 || size > 1<<14 {
-		return "", head
+		return "", head, true
 	}
 	body := make([]byte, size)
 	m, err := io.ReadFull(c, body)
 	if err != nil {
-		return "", append(head, body[:m]...)
+		return "", append(head, body[:m]...), true
 	}
-	return sniFromClientHello(body), append(head, body...)
+	return sniFromClientHello(body), append(head, body...), true
 }
 
 // sniFromClientHello walks a ClientHello to its server_name extension.
@@ -430,21 +447,63 @@ func (s *Server) count(encrypted, plain, tunnelled bool) {
 	s.mu.Unlock()
 }
 
-// tunnel passes the connection through untouched.
-func (s *Server) tunnel(c net.Conn, br *bufio.Reader, pre []byte, addr, host, why string) {
-	up, err := s.dial(context.Background(), "tcp", addr)
+// dialed is a connection to the site being made while the ECH lookup runs:
+// whichever finishes first waits for the other, and a site without a key pays
+// for one round trip instead of two.
+type dialed struct {
+	conn net.Conn
+	err  error
+	done chan struct{}
+}
+
+func (s *Server) dialSoon(addr string) *dialed {
+	d := &dialed{done: make(chan struct{})}
+	go func() {
+		d.conn, d.err = s.dial(context.Background(), "tcp", addr)
+		close(d.done)
+	}()
+	return d
+}
+
+func (d *dialed) wait() (net.Conn, error) {
+	if d == nil {
+		return nil, errors.New("ech: no connection started")
+	}
+	<-d.done
+	return d.conn, d.err
+}
+
+// discard closes a connection the engine started and will not use.
+func (d *dialed) discard() {
+	if d == nil {
+		return
+	}
+	go func() {
+		if c, err := d.wait(); err == nil {
+			c.Close()
+		}
+	}()
+}
+
+// tunnel passes the connection through untouched. up, when given, is a
+// connection already being made to the same address.
+func (s *Server) tunnel(c net.Conn, br *bufio.Reader, pre []byte, up *dialed, addr, host, why string) {
+	if up == nil {
+		up = s.dialSoon(addr)
+	}
+	uc, err := up.wait()
 	if err != nil {
 		s.log.Debug("ech: tunnel failed", "host", host, "err", err)
 		return
 	}
-	defer up.Close()
+	defer uc.Close()
 	s.count(false, false, true)
 	s.note(host, "tunnelling", why)
 	go func() {
-		io.Copy(up, io.MultiReader(bytes.NewReader(pre), br)) // the peeked bytes, then the rest
-		up.Close()
+		io.Copy(uc, io.MultiReader(bytes.NewReader(pre), br)) // the peeked bytes, then the rest
+		uc.Close()
 	}()
-	io.Copy(c, up)
+	io.Copy(c, uc)
 }
 
 // ---- certificate authority ----
@@ -564,8 +623,9 @@ func (a *authority) certFor(host string) (*tls.Certificate, error) {
 // ---- ECH config lookup ----
 
 type echCache struct {
-	mu    sync.Mutex
-	entry map[string]echEntry
+	mu      sync.Mutex
+	entry   map[string]echEntry
+	pending map[string]chan struct{} // lookups in flight, one per host
 }
 
 type echEntry struct {
@@ -573,40 +633,105 @@ type echEntry struct {
 	expiry time.Time
 }
 
+// echConfig is the site's ECH key list. One page load opens several
+// connections to a host at once: the first asks the resolver and the rest
+// wait for that answer instead of each sending a query of their own.
 func (s *Server) echConfig(host string) []byte {
 	s.ech.mu.Lock()
-	e, ok := s.ech.entry[host]
-	s.ech.mu.Unlock()
-	if ok && time.Now().Before(e.expiry) {
+	if e, ok := s.ech.entry[host]; ok && time.Now().Before(e.expiry) {
+		s.ech.mu.Unlock()
 		return e.config
 	}
-	cfg, err := s.lookupECH(host)
-	if err != nil {
-		// One immediate retry: a single dropped query should not cost a site
-		// its ECH.
-		time.Sleep(150 * time.Millisecond)
-		if cfg2, err2 := s.lookupECH(host); err2 == nil {
-			cfg, err = cfg2, nil
-		}
+	if ch, ok := s.ech.pending[host]; ok {
+		s.ech.mu.Unlock()
+		<-ch
+		s.ech.mu.Lock()
+		e := s.ech.entry[host]
+		s.ech.mu.Unlock()
+		return e.config
 	}
-	ttl := time.Hour
-	if err != nil {
-		s.log.Debug("ech: lookup failed", "host", host, "err", err)
-		ttl = 30 * time.Second
-	} else if len(cfg) == 0 {
-		ttl = 10 * time.Minute
+	if s.ech.pending == nil {
+		s.ech.pending = map[string]chan struct{}{}
 	}
+	ch := make(chan struct{})
+	s.ech.pending[host] = ch
+	s.ech.mu.Unlock()
+
+	cfg, ttl := s.lookup(host)
+
 	s.ech.mu.Lock()
 	s.ech.entry[host] = echEntry{config: cfg, expiry: time.Now().Add(ttl)}
+	delete(s.ech.pending, host)
 	s.ech.mu.Unlock()
+	close(ch)
 	return cfg
 }
 
-func (s *Server) lookupECH(host string) ([]byte, error) {
+// echKnown reports whether the cache already says this site has a key. Such a
+// connection belongs to the transport that keeps it, so the engine does not
+// start one of its own that it would only close again.
+func (s *Server) echKnown(host string) bool {
+	s.ech.mu.Lock()
+	defer s.ech.mu.Unlock()
+	e, ok := s.ech.entry[host]
+	return ok && len(e.config) > 0 && time.Now().Before(e.expiry)
+}
+
+// rememberECH keeps the key a site says it accepts now, and forgetECH drops
+// one that did not work: a key the site has rotated away from is not tried
+// again on the next connection.
+func (s *Server) rememberECH(host string, cfg []byte) {
+	s.ech.mu.Lock()
+	s.ech.entry[host] = echEntry{config: append([]byte(nil), cfg...), expiry: time.Now().Add(time.Hour)}
+	s.ech.mu.Unlock()
+}
+
+func (s *Server) forgetECH(host string) {
+	s.ech.mu.Lock()
+	delete(s.ech.entry, host)
+	s.ech.mu.Unlock()
+}
+
+// lookup asks the resolvers and says how long the answer may be kept.
+func (s *Server) lookup(host string) ([]byte, time.Duration) {
+	deadline := time.Now().Add(dohBudget)
+	cfg, err := s.lookupECH(host, deadline)
+	if err != nil && time.Now().Add(200*time.Millisecond).Before(deadline) {
+		// One immediate retry: a single dropped query should not cost a site
+		// its ECH. Only while there is time left for it: a resolver that has
+		// just used the whole budget is not asked twice.
+		time.Sleep(150 * time.Millisecond)
+		if cfg2, err2 := s.lookupECH(host, deadline); err2 == nil {
+			cfg, err = cfg2, nil
+		}
+	}
+	switch {
+	case err != nil:
+		s.log.Debug("ech: lookup failed", "host", host, "err", err)
+		return nil, 30 * time.Second
+	case len(cfg) == 0:
+		return nil, 10 * time.Minute
+	}
+	return cfg, time.Hour
+}
+
+// dohAttempt is how long one resolver has to answer, and dohBudget the whole
+// lookup. The DoH client's own timeout is five seconds: a resolver that is
+// down would otherwise hold the browser's handshake for five seconds, and the
+// next resolver for five more.
+const (
+	dohAttempt = 1500 * time.Millisecond
+	dohBudget  = 3 * time.Second
+)
+
+func (s *Server) lookupECH(host string, deadline time.Time) ([]byte, error) {
 	var firstErr error
 	for _, url := range s.opts.DoH {
 		if url == "" {
 			continue
+		}
+		if time.Now().After(deadline) {
+			break
 		}
 		raw, err := s.dohQuery(url, host)
 		if err != nil {
@@ -632,6 +757,8 @@ func (s *Server) lookupECH(host string) ([]byte, error) {
 
 // dohQuery asks a DoH resolver for the host's HTTPS record.
 func (s *Server) dohQuery(url, name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dohAttempt)
+	defer cancel()
 	var q []byte
 	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
 		if len(label) == 0 || len(label) > 63 {
@@ -646,7 +773,7 @@ func (s *Server) dohQuery(url, name string) ([]byte, error) {
 	binary.BigEndian.PutUint16(h[4:], 1)
 	msg := append(append(h, q...), 0, 65, 0, 1) // type HTTPS (65), class IN
 
-	req, err := http.NewRequest("POST", url, strings.NewReader(string(msg)))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(string(msg)))
 	if err != nil {
 		return nil, err
 	}
@@ -745,13 +872,20 @@ func (s *Server) dialUpstreamCtx(ctx context.Context, addr, host string) (net.Co
 	if err != nil {
 		var rej *tls.ECHRejectionError
 		if errors.As(err, &rej) && len(rej.RetryConfigList) > 0 {
+			// The site has a key this one cannot open any more: keep the one
+			// it named, so the next connection starts with that instead of
+			// paying for this rejected handshake again.
 			cfg.EncryptedClientHelloConfigList = rej.RetryConfigList
+			s.rememberECH(host, rej.RetryConfigList)
 			conn, err = dial()
 		}
 	}
 	if err != nil && len(cfg.EncryptedClientHelloConfigList) > 0 {
-		// Never lose the page over ECH: fall back to a plain handshake, loudly.
+		// Never lose the page over ECH: fall back to a plain handshake,
+		// loudly, and drop a key that does not work so the next connection
+		// does not pay for it too.
 		s.log.Warn("ech: ECH failed, falling back to plaintext", "host", host, "err", err)
+		s.forgetECH(host)
 		cfg.EncryptedClientHelloConfigList = nil
 		cfg.MinVersion = tls.VersionTLS12
 		conn, err = dial()

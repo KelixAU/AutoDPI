@@ -69,6 +69,18 @@ func (d *Daemon) echPort() int {
 	if srv == nil {
 		return 0
 	}
+	if !ech.Trusted(srv.CAPath()) {
+		// The certificate this engine presents is not the one this Mac trusts
+		// (removed by hand, or a purge left an older one behind): every page
+		// it inspected would show a warning. Trust it again; when that does
+		// not work, leave the engine out of the capture rather than break
+		// pages quietly.
+		if err := ech.Trust(srv.CAPath()); err != nil {
+			d.log.Warn("ech: the certificate is not trusted; the engine stays out of the capture", "err", err)
+			d.note("ech", "", "not trusted: "+err.Error())
+			return 0
+		}
+	}
 	if srv.Port() > 0 {
 		return srv.Port()
 	}

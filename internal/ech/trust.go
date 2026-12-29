@@ -1,10 +1,17 @@
 package ech
 
 import (
+	"bytes"
+	"encoding/pem"
 	"errors"
+	"os"
 	"os/exec"
 	"runtime"
 )
+
+// caName is the certificate's common name, which is how the keychain is asked
+// for it before the certificate itself is compared.
+const caName = "AutoDPI ECH CA"
 
 // Trust makes the certificate trusted for this Mac's users, and Untrust takes
 // it away again.
@@ -26,38 +33,73 @@ func Trust(caPath string) error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
+	der, err := certDER(caPath)
+	if err != nil {
+		return err
+	}
 	// Already trusted: nothing to do. Adding it a second time is an error
 	// ("exit status 1"), which used to turn the switch back off for a Mac
 	// whose certificate was trusted all along.
-	if trusted() {
+	if trustedDER(der) {
 		return nil
 	}
 	if err := exec.Command("/usr/bin/security", "add-trusted-cert", "-d", "-r", "trustRoot",
 		"-k", "/Library/Keychains/System.keychain", caPath).Run(); err != nil {
-		if trusted() {
+		if trustedDER(der) {
 			return nil // it took, whatever it said
 		}
 		return err
 	}
-	if !trusted() {
+	if !trustedDER(der) {
 		return errors.New("the trust setting did not take")
 	}
 	return nil
 }
 
-// trusted reports whether our certificate is in the system keychain.
-func trusted() bool {
-	out, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-c", "AutoDPI ECH CA",
-		"/Library/Keychains/System.keychain").Output()
-	return err == nil && len(out) > 0
-}
-
-// Trusted is trusted, for the status the apps read.
-func Trusted() bool {
+// Trusted reports whether this exact certificate is the one macOS trusts.
+//
+// By name alone it is not: an install that was purged can leave a trusted
+// certificate of an earlier AutoDPI behind (a purge deletes the file the
+// trust was removed by), and the next install's certificate, a different one
+// under the same name, then read as trusted while nothing trusted it: every
+// page the engine inspected showed a warning.
+func Trusted(caPath string) bool {
 	if runtime.GOOS != "darwin" {
 		return true
 	}
-	return trusted()
+	der, err := certDER(caPath)
+	if err != nil {
+		return false
+	}
+	return trustedDER(der)
+}
+
+// certDER is the certificate file's DER bytes.
+func certDER(caPath string) ([]byte, error) {
+	b, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(b)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("ech: unreadable CA file")
+	}
+	return block.Bytes, nil
+}
+
+// trustedDER reports whether the system keychain holds this certificate.
+func trustedDER(der []byte) bool {
+	out, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-p",
+		"-c", caName, "/Library/Keychains/System.keychain").Output()
+	if err != nil {
+		return false
+	}
+	for block, rest := pem.Decode(out); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type == "CERTIFICATE" && bytes.Equal(block.Bytes, der) {
+			return true
+		}
+	}
+	return false
 }
 
 // Untrust removes the trust Trust added. A certificate that is not there is

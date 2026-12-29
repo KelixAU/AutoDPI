@@ -187,6 +187,7 @@ func WatchApp(ctx context.Context, p paths.Set, log *slog.Logger) bool {
 // goes, the learned lists stay, and the job is unloaded last, which ends
 // this process.
 func RemoveSelf(p paths.Set) {
+	untrustECH(p) // the certificate goes with the service, as on uninstall
 	_ = launchd.RemoveInstalled(p)
 	_ = os.Remove(agentPath)
 	_ = os.Remove(filepath.Join(p.Support, ".app-seen"))

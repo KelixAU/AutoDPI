@@ -2161,7 +2161,7 @@ func (d *Daemon) startSingBox(ctx context.Context) error {
 		Engines: d.eng(), ObserverPort: d.obsPort, RuleDir: d.p.Run,
 		Tun: d.opt.TestPort == 0, TestPort: d.opt.TestPort,
 		BlockQUIC: d.cfg.BlockQUIC, SpoofSNI: d.cfg.SpoofSNI,
-		ECH:  d.echPort(),
+		ECH: d.echPort(), ECHProcs: echProcs(d.cfg.ECHAllApps),
 		IPv6: d.sbV6, DoH: d.cfg.DoHServers,
 		LocalDNS: d.sbGateway, LocalSuffixes: append(domain.LocalSuffixes(), d.cfg.LocalDomains...),
 		DirectDomains: slices.Concat(warpDomains, d.cfg.DirectDomains),
