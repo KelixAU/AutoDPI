@@ -81,6 +81,8 @@ func wordingTable() []wording {
 		{re: regexp.MustCompile(`^on: WARP's local proxy \(port (\d+)\) is the last engine$`), tr: "açıldı: WARP'ın yerel proxy'si (port $1) son motor"},
 		{re: regexp.MustCompile(`^found: WARP's local proxy \(port (\d+)\) was added as the last engine$`), tr: "bulundu: WARP'ın yerel proxy'si (port $1) son motor olarak eklendi"},
 		{re: regexp.MustCompile(`^off$`), tr: "kapatıldı"},
+		{re: regexp.MustCompile(`^on$`), tr: "açıldı"},
+		{re: regexp.MustCompile(`^not trusted: (.*)$`), tr: "sertifika güvenilir değil: $1"},
 		{re: regexp.MustCompile(`^the list file could not be read and was set aside; the list starts empty$`), tr: "liste dosyası okunamadı ve kenara alındı; liste boş başlıyor"},
 		{re: regexp.MustCompile(`(?s)^an engine's port changed, restarting capture$`), tr: "bir motorun portu değişti, yakalama yeniden başlatılıyor"},
 		{re: regexp.MustCompile(`(?s)^gateway changed \((.*)\), restarting capture$`), tr: "ağ geçidi değişti ($1), yakalama yeniden başlatılıyor"},
