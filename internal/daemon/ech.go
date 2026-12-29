@@ -158,7 +158,10 @@ func (d *Daemon) echSwitch(r ipc.Request, on bool) (any, error) {
 		}
 		d.note("ech", "", "on")
 	} else {
-		_ = ech.Untrust(filepath.Join(d.p.Support, "ech", "ca.pem"))
+		// The certificate stays trusted while the switch is off: macOS asks
+		// for a password to trust it, the service cannot always give one, and
+		// a switch that needs a Terminal to come back on is worse than a
+		// trusted certificate that is not being used. Uninstall removes it.
 		d.note("ech", "", "off")
 	}
 	// The rule is part of the capture's configuration, which is built at
