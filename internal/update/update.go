@@ -33,7 +33,7 @@ import (
 )
 
 // Repo is where releases are published.
-const Repo = "Shuushi0/AutoDPI"
+const Repo = "KelixAU/AutoDPI"
 
 // API is the release list; tests point it at a local server.
 var API = "https://api.github.com/repos/" + Repo + "/releases?per_page=20"

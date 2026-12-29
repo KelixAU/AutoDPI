@@ -1,5 +1,7 @@
 # AutoDPI
 
+> **Unofficial ECH build.** This fork is upstream AutoDPI plus [PR #8](https://github.com/Shuushi0/AutoDPI/pull/8) (ECH), released here so it can be installed and updated now. Downloads: [Releases](https://github.com/KelixAU/AutoDPI/releases). Not supported by the upstream author: see [FORK.md](FORK.md).
+
 **AutoDPI opens the sites your network blocks, on macOS and Windows. There is nothing to set up and no VPN
 account: install it and it finds out by itself which sites are blocked and how to open them.**
 

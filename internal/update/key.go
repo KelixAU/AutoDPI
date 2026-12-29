@@ -8,7 +8,7 @@ import (
 // PublicKey verifies SHA256SUMS.sig. Its private half lives only on the
 // release machine (tools/relsign); a release signed with anything else is
 // refused.
-var PublicKey = mustKey("IrV7HyrQKaSB03ma8cDzMmfJMvOjkp23MJXofoAraxM=")
+var PublicKey = mustKey("Tqg8VYJzLLcdPC57oj4KG3iWAnWOYZYQTLYcAj3KGlM=")
 
 func mustKey(s string) ed25519.PublicKey {
 	b, err := base64.StdEncoding.DecodeString(s)
