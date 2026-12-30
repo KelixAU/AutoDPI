@@ -52,6 +52,22 @@ type Options struct {
 	// unpinned connection comes back into this engine and one connection
 	// becomes thousands (see netx.Dialer).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Hedge is how long a connection gets to produce the first byte of an
+	// answer before an engine is tried alongside it. Zero uses the same
+	// millisecond the observer uses (config hedge_ms).
+	Hedge time.Duration
+	// Ladder is AutoDPI's own engines, asked for at the moment they are
+	// needed: they come and go (WARP rests, ciadpi is woken). Nil leaves the
+	// engine with no fallback: a connection it cannot open stays closed.
+	Ladder func() []LadderEngine
+	// Listed names the engine a site is listed for, "" when it is not: the
+	// fallback starts there, because that is the engine the daemon already
+	// knows opens this site.
+	Listed func(host string) string
+	// Events is told about a site an engine had to open. The daemon turns it
+	// into the event the observer reports, so the site is learned and
+	// repaired by the same code.
+	Events func(Event)
 }
 
 // Server is the running engine.
@@ -68,11 +84,15 @@ type Server struct {
 	// full handshake again.
 	sessions tls.ClientSessionCache
 	trMu     sync.Mutex
-	trs      map[string]*hostTransport // one per site, kept while it is in use
-	addrs    map[string]string         // the address sing-box last gave for a site
+	trs      map[string]*hostTransport  // one per site, kept while it is in use
+	ltrs     map[string]*http.Transport // one per site and engine, same reason
+	addrs    map[string]string          // the address sing-box last gave for a site
 	mu       sync.Mutex
 	stats    Stats
-	seen     map[string]bool // hosts already named in the log at Info
+	seen     map[string]bool                             // hosts already named in the log at Info
+	reported map[string]time.Time                        // hosts an engine opened lately (see report)
+	ladderRT func(host, engine string) http.RoundTripper // tests only
+	slow     map[string]bool                             // hosts the engine was merely slower than
 }
 
 // Stats is what the status page can show.
@@ -493,17 +513,101 @@ func (s *Server) tunnel(c net.Conn, br *bufio.Reader, pre []byte, up *dialed, ad
 	}
 	uc, err := up.wait()
 	if err != nil {
+		// The ECH path could not even open the site: an engine may.
+		if s.replay(c, br, firstFlight(pre, br), addr, host, err) {
+			return
+		}
 		s.log.Debug("ech: tunnel failed", "host", host, "err", err)
 		return
 	}
 	defer uc.Close()
 	s.count(false, false, true)
 	s.note(host, "tunnelling", why)
+	s.relay(c, br, pre, uc, addr, host)
+}
+
+// relay sends the browser's first flight upstream and copies what comes back.
+// When the site answers nothing at all before the hedge runs out (a reset, a
+// dropped connection, an injected reply), the very same first flight is
+// replayed through an engine, which is what makes a site the ECH engine cannot
+// open still open, and still be learned.
+func (s *Server) relay(c net.Conn, br *bufio.Reader, pre []byte, uc net.Conn, addr, host string) {
+	first := firstFlight(pre, br)
+	if _, err := uc.Write(first); err != nil {
+		uc.Close()
+		s.replay(c, br, first, addr, host, err)
+		return
+	}
+	// The first byte decides whether this path works at all.
+	_ = uc.SetReadDeadline(time.Now().Add(s.hedge()))
+	n, err := io.CopyN(c, uc, 1)
+	_ = uc.SetReadDeadline(time.Time{})
+	if n == 0 {
+		uc.Close()
+		s.replay(c, br, first, addr, host, err)
+		return
+	}
 	go func() {
-		io.Copy(uc, io.MultiReader(bytes.NewReader(pre), br)) // the peeked bytes, then the rest
+		io.Copy(uc, br)
 		uc.Close()
 	}()
 	io.Copy(c, uc)
+}
+
+// replay opens the site through an engine and puts the same first flight in
+// front of it. The site is reported only when the engine actually answers, so
+// the daemon hears about a repair that happened rather than one that was tried.
+func (s *Server) replay(c net.Conn, br *bufio.Reader, first []byte, addr, host string, why error) bool {
+	if !s.hedging() {
+		return false
+	}
+	start := time.Now()
+	uc, engine, err := s.ladderDial(context.Background(), host, addr, "")
+	if err != nil {
+		s.log.Debug("ech: no engine opened it either", "host", host, "err", err)
+		return false
+	}
+	defer uc.Close()
+	if _, err := uc.Write(first); err != nil {
+		return false
+	}
+	_ = uc.SetReadDeadline(time.Now().Add(s.hedge()))
+	n, err := io.CopyN(c, uc, 1)
+	_ = uc.SetReadDeadline(time.Time{})
+	if n == 0 {
+		s.log.Debug("ech: the engine got no answer either", "host", host, "engine", engine, "err", err)
+		return false
+	}
+	s.note(host, "tunnelling via "+engine, errText(why))
+	s.report(Event{Host: host, Dest: addr, Engine: engine, Err: errText(why), Took: time.Since(start)})
+	go func() {
+		io.Copy(uc, br)
+		uc.Close()
+	}()
+	io.Copy(c, uc)
+	return true
+}
+
+// firstFlight is what the browser has sent before the site answers: the bytes
+// read while the name was being looked for, and whatever else is already
+// buffered. Kept so a replay can put the very same bytes in front of another
+// connection.
+func firstFlight(pre []byte, br *bufio.Reader) []byte {
+	first := append([]byte(nil), pre...)
+	if br == nil {
+		return first
+	}
+	n := br.Buffered()
+	if n > replayKeep {
+		n = replayKeep
+	}
+	if n > 0 {
+		b := make([]byte, n)
+		if _, err := io.ReadFull(br, b); err == nil {
+			first = append(first, b...)
+		}
+	}
+	return first
 }
 
 // ---- certificate authority ----

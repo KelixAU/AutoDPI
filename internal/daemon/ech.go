@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Shuushi0/AutoDPI/internal/config"
 	"github.com/Shuushi0/AutoDPI/internal/ech"
 	"github.com/Shuushi0/AutoDPI/internal/fsx"
 	"github.com/Shuushi0/AutoDPI/internal/ipc"
+	"github.com/Shuushi0/AutoDPI/internal/observer"
 	"github.com/Shuushi0/AutoDPI/internal/singbox"
 )
 
@@ -43,6 +45,20 @@ func (d *Daemon) newECH() *ech.Server {
 		DoH:  echResolvers(d.cfg.ECHResolver, d.cfg.DoHServers),
 		Log:  d.log,
 		Dial: dial,
+		// A connection the ECH path cannot get through goes to the engines,
+		// on the same millisecond the observer uses for its own hedge, and
+		// the site it opened is learned the usual way (onECHEvent).
+		Hedge: time.Duration(d.cfg.HedgeMS) * time.Millisecond,
+		Ladder: func() []ech.LadderEngine {
+			engines := d.observerEngines()
+			out := make([]ech.LadderEngine, 0, len(engines))
+			for _, e := range engines {
+				out = append(out, ech.LadderEngine{Name: e.Name, Addr: e.Addr})
+			}
+			return out
+		},
+		Listed: func(host string) string { return d.listedEngine(strings.ToLower(host)) },
+		Events: d.onECHEvent,
 	})
 	if err != nil {
 		d.log.Warn("ech engine not created", "err", err)
@@ -210,4 +226,29 @@ func editConfig(path, key string, value any) error {
 		return err
 	}
 	return fsx.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// onECHEvent is the ECH engine's hook: a connection it could not get through
+// and an engine opened instead. It becomes the event the observer reports, so
+// the site is judged, listed and repaired by the same code, and the next
+// connection to it goes straight to that engine, because an engine's rules
+// come before the ECH rule.
+func (d *Daemon) onECHEvent(ev ech.Event) {
+	if ev.Host == "" || ev.Engine == "" {
+		return
+	}
+	why := ev.Err
+	if why == "" {
+		why = "no answer"
+	}
+	d.onEvent(observer.Event{
+		Time:    time.Now(),
+		SNI:     ev.Host,
+		Dest:    ev.Dest,
+		Outcome: observer.Fallback,
+		Engine:  ev.Engine,
+		Blocked: true,
+		Results: map[string]string{"ech": why, ev.Engine: "opened"},
+		Took:    ev.Took,
+	})
 }
