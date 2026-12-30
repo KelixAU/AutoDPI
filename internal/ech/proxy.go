@@ -53,7 +53,7 @@ func (s *Server) proxy(host string) http.Handler {
 			pr.Out.URL.Host = host
 			pr.Out.Host = host
 		},
-		Transport:     s.transport(host),
+		Transport:     &hedgedTransport{s: s, host: host, tr: s.transport(host)},
 		FlushInterval: -1, // stream what comes, do not wait for a buffer to fill
 		ModifyResponse: func(resp *http.Response) error {
 			// A proxy cannot see QUIC: the browser must not learn the site
