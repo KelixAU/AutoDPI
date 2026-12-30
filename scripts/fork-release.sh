@@ -133,6 +133,12 @@ through untouched. The first request on a connection pays one extra handshake
 they cost direct. QUIC is refused while the switch is on, so a browser that only
 spoke HTTP/3 starts again over TCP.
 
+**When the engine cannot open a site.** The request goes to AutoDPI's own engines
+instead, at once when the ECH attempt fails and after about a second when it has
+not answered, and whichever answers first is what the browser gets. The site is
+then learned and repaired as usual, so later visits go straight through the
+engine that opens it.
+
 **Installing.** Open the dmg, drag AutoDPI into Applications, then follow the
 macOS steps in the README: the app is not signed by Apple, so the first launch
 needs Open Anyway in System Settings > Privacy & Security.
